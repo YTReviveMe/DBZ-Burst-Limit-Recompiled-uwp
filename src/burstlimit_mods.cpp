@@ -490,7 +490,7 @@ struct Archive {
       return false;
     }
     out.resize(size_t(size));
-    return file.Read(offset, out.data(), out.size(), &read) && read == out.size();
+    return file.Read(offset + sizeof(head), out.data(), out.size(), &read) && read == out.size();
   }
 
   bool Open(const std::filesystem::path& archive_path, std::string& error) {
