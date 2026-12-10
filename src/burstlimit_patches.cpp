@@ -537,6 +537,15 @@ bool Is60FpsEnabled() {
 // file or the command line that the settings don't match yet is applied now.
 void BurstLimitGraphicsPresetReady() {
   g_graphics_preset_ready.store(true);
+#if defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_APP
+  if (DrawResolutionHeight() <= 0 &&
+      rex::cvar::GetFlagSource("draw_resolution_height") == rex::cvar::Source::kDefault &&
+      rex::cvar::GetFlagSource("draw_resolution_scale_x") == rex::cvar::Source::kDefault &&
+      rex::cvar::GetFlagSource("draw_resolution_scale_y") == rex::cvar::Source::kDefault &&
+      rex::cvar::GetFlagSource("resolution_scale") == rex::cvar::Source::kDefault) {
+    rex::cvar::SetFlagByName("draw_resolution_height", "1080");
+  }
+#endif
   // Configs from before the Resolution by height: the whole scale they had.
   if (DrawResolutionHeight() <= 0) {
     int y = std::atoi(rex::cvar::GetFlagByName(
@@ -559,6 +568,12 @@ void BurstLimitGraphicsPresetReady() {
 // don't always go through the change callbacks).
 void BurstLimitApplyPostEffectSettings() {
 #if defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_APP
+  if (rex::cvar::GetFlagSource("frame_rate") == rex::cvar::Source::kDefault) {
+    rex::cvar::SetFlagByName("frame_rate", "60");
+  }
+  if (rex::cvar::GetFlagSource("button_icons") == rex::cvar::Source::kDefault) {
+    rex::cvar::SetFlagByName("button_icons", "xbox");
+  }
   if (DrawResolutionHeight() > 1440) {
     rex::cvar::SetFlagByName("draw_resolution_height", "1440");
   }
