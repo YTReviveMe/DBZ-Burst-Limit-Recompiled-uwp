@@ -69,6 +69,7 @@ rex::ui::ButtonGlyphs BurstLimitGlyphsForStyle(int style);
 // burstlimit_mods.cpp
 std::vector<std::pair<std::string, bool>> BurstLimitModsList();
 std::string BurstLimitModsSetBeforeBoot(const std::vector<bool>& on);
+std::filesystem::path BurstLimitModsDirectory();
 // burstlimit_saves.cpp
 std::string BurstLimitUnzip(
     const std::vector<uint8_t>& zip,
@@ -701,13 +702,22 @@ class StartScreen final : public rex::ui::ImGuiDialog {
       rows.push_back({Action::kMod, mods_[i].first, mods_[i].second ? "ON" : "OFF",
                       mods_[i].second ? 0u : kMuted, int(i)});
     }
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
     rows.push_back({Action::kModsFolder, "Open the mods folder"});
+#endif
     rows.push_back({Action::kBack, "Back"});
     heading = "Mods";
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+    lines.push_back({"Folder: " + BurstLimitModsDirectory().string(), kMuted});
+#endif
     if (mods_.empty()) {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+      lines.push_back({"Put each mod in its own folder there, then restart the app.", kMuted});
+#else
       lines.push_back({"No mods yet: put each mod in its own folder inside the mods folder next "
                        "to burstlimit.exe, then come back here.",
                        kMuted});
+#endif
     } else {
       lines.push_back({"A / Enter / click switches a mod on or off. When two mods replace the "
                        "same file, the one lower in the list wins. Online, both players need the "
@@ -804,7 +814,7 @@ class StartScreen final : public rex::ui::ImGuiDialog {
       }
       case Action::kModsFolder: {
         BurstLimitPlayMenuSound(1);
-        const fs::path folder = ExeDirectory() / "mods";
+        const fs::path folder = BurstLimitModsDirectory();
         std::error_code ec;
         fs::create_directories(folder, ec);
 #if WINAPI_FAMILY != WINAPI_FAMILY_APP

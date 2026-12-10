@@ -2,8 +2,7 @@
 // added to the main menu under Options. (The "Exit Game" entry under it,
 // burstlimit_exit.cpp, is added and confirmed by the same hooks and panel.)
 //
-// A mod is a folder in <burstlimit.exe folder>\mods\. Its files are named
-// like the files inside the game's archive LONG2DATA_US.CPK (e.g.
+// Mod files are named like the files inside the game's archive LONG2DATA_US.CPK (e.g.
 // BCGHM000.NUX, or a path such as PAC\CMN\CH\BCGHM\BCGHM000.NUX when a name
 // isn't enough) and replace them. An optional mod.toml gives it a name:
 //   name = "Teen Gohan (Super Hero)"
@@ -72,6 +71,12 @@
 #include <utility>
 #include <vector>
 
+#include <rex/platform.h>
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+#include <windows.h>
+#include <fileapifromapp.h>
+#endif
+
 #include <fmt/format.h>
 #include <imgui.h>
 
@@ -92,8 +97,7 @@
 #include "burstlimit_cpk.h"
 
 REXCVAR_DEFINE_BOOL(mods_enabled, true, "Patches",
-                    "Load the mods switched on in the Mods menu (mods folder next to "
-                    "burstlimit.exe). false starts the game without them")
+                    "Load the mods switched on in the Mods menu. false starts the game without them")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 // burstlimit_online.cpp: sets the online version again (the mods are part of it).
@@ -229,11 +233,21 @@ std::string EscapeToml(std::string_view text) {
 }
 
 bool ReadText(const std::filesystem::path& path, std::string& text) {
-  std::ifstream file(path, std::ios::binary);
+  rex::filesystem::FileInfo info;
+  if (!rex::filesystem::GetInfo(path, &info) ||
+      info.type != rex::filesystem::FileInfo::Type::kFile || info.total_size > (1u << 20)) {
+    return false;
+  }
+  auto file = rex::filesystem::FileHandle::OpenExisting(
+      path, rex::filesystem::FileAccess::kFileReadData);
   if (!file) {
     return false;
   }
-  text.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+  text.resize(info.total_size);
+  size_t read = 0;
+  if (!file->Read(0, text.data(), text.size(), &read) || read != text.size()) {
+    return false;
+  }
   if (text.size() >= 3 && uint8_t(text[0]) == 0xEF && uint8_t(text[1]) == 0xBB &&
       uint8_t(text[2]) == 0xBF) {
     text.erase(0, 3);
@@ -463,11 +477,11 @@ struct Archive {
     }
   };
 
-  static bool ReadChunk(std::ifstream& file, uint64_t offset, const char* magic,
+  static bool ReadChunk(rex::filesystem::FileHandle& file, uint64_t offset, const char* magic,
                         std::vector<uint8_t>& out) {
     uint8_t head[16];
-    file.seekg(std::streamoff(offset));
-    if (!file.read(reinterpret_cast<char*>(head), sizeof(head)) ||
+    size_t read = 0;
+    if (!file.Read(offset, head, sizeof(head), &read) || read != sizeof(head) ||
         std::memcmp(head, magic, 4) != 0) {
       return false;
     }
@@ -476,21 +490,23 @@ struct Archive {
       return false;
     }
     out.resize(size_t(size));
-    return bool(file.read(reinterpret_cast<char*>(out.data()), std::streamsize(size)));
+    return file.Read(offset, out.data(), out.size(), &read) && read == out.size();
   }
 
   bool Open(const std::filesystem::path& archive_path, std::string& error) {
     path = archive_path;
-    std::error_code ec;
-    size = std::filesystem::file_size(path, ec);
-    if (ec) {
+    rex::filesystem::FileInfo info;
+    if (!rex::filesystem::GetInfo(path, &info) ||
+        info.type != rex::filesystem::FileInfo::Type::kFile) {
       error = "can't read " + PathUtf8(path);
       return false;
     }
-    std::ifstream file(path, std::ios::binary);
+    size = info.total_size;
+    auto file = rex::filesystem::FileHandle::OpenExisting(
+        path, rex::filesystem::FileAccess::kFileReadData);
     std::vector<uint8_t> bytes;
     Utf header;
-    if (!file || !ReadChunk(file, 0, "CPK ", bytes)) {
+    if (!file || !ReadChunk(*file, 0, "CPK ", bytes)) {
       error = "not a CPK archive it can read";
       return false;
     }
@@ -510,12 +526,16 @@ struct Archive {
     }
     base = content_offset ? std::min(toc_offset, content_offset) : toc_offset;
     Utf toc;
-    if (!ReadChunk(file, toc_offset, "TOC ", bytes) || !toc.Parse(std::move(bytes))) {
+    if (!ReadChunk(*file, toc_offset, "TOC ", bytes) || !toc.Parse(std::move(bytes))) {
       error = "can't read the archive's TOC";
       return false;
     }
-    file.seekg(std::streamoff(toc_offset));
-    file.read(reinterpret_cast<char*>(toc_head.data()), std::streamsize(toc_head.size()));
+    size_t read = 0;
+    if (!file->Read(toc_offset, toc_head.data(), toc_head.size(), &read) ||
+        read != toc_head.size()) {
+      error = "can't read the archive's TOC";
+      return false;
+    }
     auto column = [&](const char* name, Column& out) {
       const Utf::Col* col = toc.Find(name);
       if (!col || col->storage != 0x50 || (col->type != 0x4 && col->type != 0x5 &&
@@ -1047,6 +1067,27 @@ std::vector<std::string> ReadEnabledList(const std::filesystem::path& directory)
 
 bool WriteEnabledList(const std::filesystem::path& directory,
                       const std::vector<std::string>& folders) {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  if (!CreateDirectoryFromAppW(directory.c_str(), nullptr) &&
+      GetLastError() != ERROR_ALREADY_EXISTS) {
+    return false;
+  }
+  std::string text = "enabled = [";
+  for (size_t i = 0; i < folders.size(); ++i) {
+    text += (i ? ", " : "") + EscapeToml(folders[i]);
+  }
+  text += "]\n";
+  const auto path = directory / kListFile;
+  HANDLE file = CreateFile2FromAppW(path.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  DWORD written = 0;
+  const bool ok = WriteFile(file, text.data(), DWORD(text.size()), &written, nullptr) &&
+                  written == text.size();
+  CloseHandle(file);
+  return ok;
+#else
   std::error_code ec;
   std::filesystem::create_directories(directory, ec);
   const std::filesystem::path path = directory / kListFile;
@@ -1070,6 +1111,7 @@ bool WriteEnabledList(const std::filesystem::path& directory,
   }
   std::filesystem::rename(temp, path, ec);
   return !ec;
+#endif
 }
 
 std::string DisplayName(const std::string& folder) {
@@ -1081,12 +1123,10 @@ std::string DisplayName(const std::string& folder) {
 bool IsPs3ModelFile(const std::filesystem::path& path);
 
 void ScanMods(ModsState& state, const Archive* archive) {
-  std::error_code ec;
   std::vector<std::filesystem::path> folders;
-  for (auto it = std::filesystem::directory_iterator(state.directory, ec);
-       !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
-    if (it->is_directory(ec)) {
-      folders.push_back(it->path());
+  for (const auto& entry : rex::filesystem::ListFiles(state.directory)) {
+    if (entry.type == rex::filesystem::FileInfo::Type::kDirectory) {
+      folders.push_back(state.directory / entry.name);
     }
   }
   std::sort(folders.begin(), folders.end(), [](const auto& a, const auto& b) {
@@ -1131,40 +1171,44 @@ void ScanMods(ModsState& state, const Archive* archive) {
       });
     };
     std::vector<ModFile> files;
-    for (auto it = std::filesystem::recursive_directory_iterator(folder, ec);
-         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-      if (!it->is_regular_file(ec)) {
-        continue;
-      }
-      ModFile file;
-      file.path = it->path();
-      file.relative = PathUtf8(it->path().lexically_relative(folder));
-      if (Upper(file.relative) == Upper(kInfoFile) || Upper(file.relative) == Upper(kSlotFile)) {
-        continue;
-      }
-      const std::string upper = Upper(file.relative);
-      if (std::find(pictures.begin(), pictures.end(), upper) != pictures.end()) {
-        continue;  // read by burstlimit_slots.cpp, not a game file
-      }
-      file.size = it->file_size(ec);
-      file.ps3 = IsPs3ModelFile(file.path);
-      if (archive) {
-        // Its path in the archive; else, if the slot.toml names it, a new
-        // name; else (as for any mod) a file of the same name.
-        file.rows = archive->MatchPath(upper);
-        if (file.rows.empty()) {
-          const std::string name = archive->NewName(upper);
-          if (!name.empty() && is_declared(name)) {
-            file.added = name;
-          } else {
-            file.rows = archive->MatchName(upper);
+    std::vector<std::filesystem::path> pending{folder};
+    while (!pending.empty()) {
+      const std::filesystem::path current = std::move(pending.back());
+      pending.pop_back();
+      for (const auto& entry : rex::filesystem::ListFiles(current)) {
+        const std::filesystem::path path = current / entry.name;
+        if (entry.type == rex::filesystem::FileInfo::Type::kDirectory) {
+          pending.push_back(path);
+          continue;
+        }
+        ModFile file;
+        file.path = path;
+        file.relative = PathUtf8(path.lexically_relative(folder));
+        if (Upper(file.relative) == Upper(kInfoFile) || Upper(file.relative) == Upper(kSlotFile)) {
+          continue;
+        }
+        const std::string upper = Upper(file.relative);
+        if (std::find(pictures.begin(), pictures.end(), upper) != pictures.end()) {
+          continue;
+        }
+        file.size = entry.total_size;
+        file.ps3 = IsPs3ModelFile(file.path);
+        if (archive) {
+          file.rows = archive->MatchPath(upper);
+          if (file.rows.empty()) {
+            const std::string name = archive->NewName(upper);
+            if (!name.empty() && is_declared(name)) {
+              file.added = name;
+            } else {
+              file.rows = archive->MatchName(upper);
+            }
           }
         }
-      }
-      if (file.rows.empty() && file.added.empty()) {
-        mod.unknown.push_back(file.relative);
-      } else {
-        files.push_back(std::move(file));
+        if (file.rows.empty() && file.added.empty()) {
+          mod.unknown.push_back(file.relative);
+        } else {
+          files.push_back(std::move(file));
+        }
       }
     }
     std::sort(files.begin(), files.end(),
@@ -1249,25 +1293,43 @@ std::vector<Conflict> Conflicts(const ModsState& state, const std::vector<bool>&
 }
 
 bool HashFile(const std::filesystem::path& path, Fnv& fnv) {
-  std::ifstream file(path, std::ios::binary);
+  rex::filesystem::FileInfo info;
+  if (!rex::filesystem::GetInfo(path, &info) ||
+      info.type != rex::filesystem::FileInfo::Type::kFile) {
+    return false;
+  }
+  auto file = rex::filesystem::FileHandle::OpenExisting(
+      path, rex::filesystem::FileAccess::kFileReadData);
   if (!file) {
     return false;
   }
   std::vector<char> buffer(1 << 20);
-  while (file) {
-    file.read(buffer.data(), std::streamsize(buffer.size()));
-    fnv.Add(buffer.data(), size_t(file.gcount()));
+  for (size_t offset = 0; offset < info.total_size;) {
+    const size_t length = std::min(buffer.size(), info.total_size - offset);
+    size_t read = 0;
+    if (!file->Read(offset, buffer.data(), length, &read) || read != length) {
+      return false;
+    }
+    fnv.Add(buffer.data(), read);
+    offset += read;
   }
   return true;
 }
 
 bool ReadFile(const std::filesystem::path& path, std::vector<uint8_t>& data) {
-  std::ifstream file(path, std::ios::binary);
+  rex::filesystem::FileInfo info;
+  if (!rex::filesystem::GetInfo(path, &info) ||
+      info.type != rex::filesystem::FileInfo::Type::kFile) {
+    return false;
+  }
+  auto file = rex::filesystem::FileHandle::OpenExisting(
+      path, rex::filesystem::FileAccess::kFileReadData);
   if (!file) {
     return false;
   }
-  data.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
-  return true;
+  data.resize(info.total_size);
+  size_t read = 0;
+  return file->Read(0, data.data(), data.size(), &read) && read == data.size();
 }
 
 // Model packs made for the PS3 version of the game: the same #NUX files, but
@@ -1276,8 +1338,10 @@ bool ReadFile(const std::filesystem::path& path, std::vector<uint8_t>& data) {
 // words) and "NDXR"; the rest of the layout is the same.
 bool IsPs3ModelFile(const std::filesystem::path& path) {
   uint8_t head[16] = {};
-  std::ifstream file(path, std::ios::binary);
-  if (!file.read(reinterpret_cast<char*>(head), 16)) {
+  auto file = rex::filesystem::FileHandle::OpenExisting(
+      path, rex::filesystem::FileAccess::kFileReadData);
+  size_t read = 0;
+  if (!file || !file->Read(0, head, sizeof(head), &read) || read != sizeof(head)) {
     return false;
   }
   if (std::memcmp(head, "NTP3", 4) == 0) {
@@ -1288,8 +1352,8 @@ bool IsPs3ModelFile(const std::filesystem::path& path) {
   }
   const uint32_t nut = Be32(head + 4);
   uint8_t magic[4] = {};
-  file.seekg(std::streamoff(nut));
-  return file.read(reinterpret_cast<char*>(magic), 4) && std::memcmp(magic, "NTP3", 4) == 0;
+  return file->Read(nut, magic, sizeof(magic), &read) && read == sizeof(magic) &&
+         std::memcmp(magic, "NTP3", 4) == 0;
 }
 
 bool ConvertPs3Textures(std::vector<uint8_t>& d, size_t base) {
@@ -1802,9 +1866,10 @@ void MapMods(ModsState& state, const std::vector<bool>& on) {
   // game hasn't read the archive yet, like the new names their files use.
   std::vector<std::string> slot_folders;
   for (const Mod& mod : state.mods) {
-    std::error_code ec;
+    rex::filesystem::FileInfo info;
     if (mod.loaded &&
-        std::filesystem::is_regular_file(state.directory / mod.folder / kSlotFile, ec)) {
+        rex::filesystem::GetInfo(state.directory / mod.folder / kSlotFile, &info) &&
+        info.type == rex::filesystem::FileInfo::Type::kFile) {
       slot_folders.push_back(mod.folder);
     }
   }
@@ -2131,7 +2196,13 @@ void BurstLimitModsSetup(const std::filesystem::path& exe_directory,
                          const std::filesystem::path& game_data_root) {
   ModsState& state = State();
   std::lock_guard<std::mutex> lock(state.mutex);
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  const std::filesystem::path install_root =
+      game_data_root.filename() == L"game_data_root" ? game_data_root.parent_path() : game_data_root;
+  state.directory = (install_root.empty() ? exe_directory : install_root) / L"mods";
+#else
   state.directory = exe_directory / "mods";
+#endif
   state.enabled = REXCVAR_GET(mods_enabled);
   state.archive_path = game_data_root / "LONG2DATA" / kArchiveName;
   Archive archive;
@@ -2199,6 +2270,12 @@ void BurstLimitModsSetup(const std::filesystem::path& exe_directory,
         }
         return overlay;
       });
+}
+
+std::filesystem::path BurstLimitModsDirectory() {
+  ModsState& state = State();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  return state.directory;
 }
 
 // For the online version string: "" without mods, else "mods.<hash>" of the

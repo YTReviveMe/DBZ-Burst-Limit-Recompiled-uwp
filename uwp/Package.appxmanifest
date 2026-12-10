@@ -3,7 +3,7 @@
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
          IgnorableNamespaces="uap rescap">
-  <Identity Name="BurstLimit.UWP" Publisher="CN=BurstLimitDev" Version="0.8.4.0" ProcessorArchitecture="x64" />
+  <Identity Name="BurstLimit.UWP" Publisher="CN=BurstLimitDev" Version="0.8.4.1" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>Dragon Ball Z: Burst Limit</DisplayName>
     <PublisherDisplayName>Burst Limit</PublisherDisplayName>
@@ -43,6 +43,16 @@
               <uap:FileType>.rxt</uap:FileType>
               <uap:FileType>.bin</uap:FileType>
               <uap:FileType>.tmp</uap:FileType>
+              <uap:FileType>.toml</uap:FileType>
+              <uap:FileType>.txt</uap:FileType>
+              <uap:FileType>.dat</uap:FileType>
+              <uap:FileType>.nux</uap:FileType>
+              <uap:FileType>.nut</uap:FileType>
+              <uap:FileType>.amb</uap:FileType>
+              <uap:FileType>.amk</uap:FileType>
+              <uap:FileType>.csb</uap:FileType>
+              <uap:FileType>.nfh</uap:FileType>
+              <uap:FileType>.ama</uap:FileType>
             </uap:SupportedFileTypes>
           </uap:FileTypeAssociation>
         </uap:Extension>

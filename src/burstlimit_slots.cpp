@@ -98,6 +98,7 @@
 #include <toml++/toml.hpp>
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/memory/utils.h>
@@ -1275,14 +1276,24 @@ std::string VoiceName(const std::string& voice) {
 
 bool ParseSlotFile(const std::filesystem::path& folder, const std::string& mod,
                    toml::table& table) {
-  std::ifstream file(folder / "slot.toml", std::ios::binary);
+  const auto path = folder / "slot.toml";
+  rex::filesystem::FileInfo info;
+  if (!rex::filesystem::GetInfo(path, &info) ||
+      info.type != rex::filesystem::FileInfo::Type::kFile || info.total_size > (1u << 20)) {
+    return false;
+  }
+  auto file = rex::filesystem::FileHandle::OpenExisting(
+      path, rex::filesystem::FileAccess::kFileReadData);
   if (!file) {
     return false;
   }
-  std::stringstream text;
-  text << file.rdbuf();
+  std::string text(info.total_size, '\0');
+  size_t read = 0;
+  if (!file->Read(0, text.data(), text.size(), &read) || read != text.size()) {
+    return false;
+  }
   try {
-    table = toml::parse(text.str());
+    table = toml::parse(text);
   } catch (const toml::parse_error& error) {
     REXLOG_ERROR("Slots: {}'s slot.toml: {} (line {})", mod, error.description(),
                  error.source().begin.line);
@@ -1300,10 +1311,11 @@ std::string ArtPath(const toml::table& table, const char* key, const std::filesy
     REXLOG_INFO("Slots:   {} {}: none - Teen Gohan's is shown", code, what);
     return {};
   }
-  std::error_code ec;
   const std::filesystem::path path = folder / std::filesystem::path(std::u8string(
                                                   relative.begin(), relative.end()));
-  if (!std::filesystem::is_regular_file(path, ec)) {
+  rex::filesystem::FileInfo info;
+  if (!rex::filesystem::GetInfo(path, &info) ||
+      info.type != rex::filesystem::FileInfo::Type::kFile) {
     REXLOG_WARN("Slots:   {} {} {} isn't in the mod - Teen Gohan's is shown", code, what,
                 relative);
     return {};
@@ -1540,10 +1552,22 @@ std::vector<uint8_t> Resize(const std::vector<uint8_t>& rgba, uint32_t w, uint32
 // the game's sprites expect) or a NUT (its first texture, as it is).
 bool ArtEntry(const std::string& path, uint32_t width, uint32_t height, uint32_t handle,
               std::vector<uint8_t>& entry) {
-  std::ifstream file(std::filesystem::path(std::u8string(path.begin(), path.end())),
-                     std::ios::binary);
-  std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)),
-                             std::istreambuf_iterator<char>());
+  const std::filesystem::path file_path(std::u8string(path.begin(), path.end()));
+  rex::filesystem::FileInfo info;
+  if (!rex::filesystem::GetInfo(file_path, &info) ||
+      info.type != rex::filesystem::FileInfo::Type::kFile) {
+    return false;
+  }
+  auto file = rex::filesystem::FileHandle::OpenExisting(
+      file_path, rex::filesystem::FileAccess::kFileReadData);
+  if (!file) {
+    return false;
+  }
+  std::vector<uint8_t> bytes(info.total_size);
+  size_t read = 0;
+  if (!file->Read(0, bytes.data(), bytes.size(), &read) || read != bytes.size()) {
+    return false;
+  }
   if (bytes.size() >= 20 && std::memcmp(bytes.data(), "NTXR", 4) == 0) {
     const uint32_t size = uint32_t(bytes[16]) << 24 | uint32_t(bytes[17]) << 16 |
                           uint32_t(bytes[18]) << 8 | bytes[19];
@@ -1605,8 +1629,9 @@ void BurstLimitSlotsDeclared(const std::filesystem::path& folder,
                              std::vector<std::string>& archive, std::vector<std::string>& other) {
   archive.clear();
   other.clear();
-  std::error_code ec;
-  if (!std::filesystem::is_regular_file(folder / "slot.toml", ec)) {
+  rex::filesystem::FileInfo info;
+  if (!rex::filesystem::GetInfo(folder / "slot.toml", &info) ||
+      info.type != rex::filesystem::FileInfo::Type::kFile) {
     return;
   }
   const std::u8string folder_name = folder.filename().u8string();
@@ -1710,11 +1735,12 @@ std::string BurstLimitSlotsArtKey() {
         continue;
       }
       any = true;
-      std::error_code ec;
       const std::filesystem::path file(std::u8string(path->begin(), path->end()));
-      const auto size = std::filesystem::file_size(file, ec);
-      const auto time = std::filesystem::last_write_time(file, ec).time_since_epoch().count();
-      key += *path + "|" + std::to_string(size) + "|" + std::to_string(time) + ";";
+      rex::filesystem::FileInfo info;
+      if (rex::filesystem::GetInfo(file, &info)) {
+        key += *path + "|" + std::to_string(info.total_size) + "|" +
+               std::to_string(info.write_timestamp) + ";";
+      }
     }
   }
   return any ? key : std::string();
