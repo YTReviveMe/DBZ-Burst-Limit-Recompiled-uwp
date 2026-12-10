@@ -227,7 +227,11 @@ struct WindowSizeCvarCallback {
         width = height = 0;
       }
       // In real pixels: window_width / window_height are in Windows' scaled pixels.
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+      const UINT dpi = 96;
+#else
       const UINT dpi = GetDpiForSystem();
+#endif
       if (dpi > 96) {
         width = int((int64_t(width) * 96 + dpi / 2) / dpi);
         height = int((int64_t(height) * 96 + dpi / 2) / dpi);
@@ -554,6 +558,17 @@ void BurstLimitGraphicsPresetReady() {
 // Called once the config and the command line are applied (values set there
 // don't always go through the change callbacks).
 void BurstLimitApplyPostEffectSettings() {
+#if defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_APP
+  if (DrawResolutionHeight() > 1440) {
+    rex::cvar::SetFlagByName("draw_resolution_height", "1440");
+  }
+  if (rex::cvar::GetFlagByName("aspect_ratio") != "16:9") {
+    rex::cvar::SetFlagByName("aspect_ratio", "16:9");
+  }
+  rex::cvar::SetFlagByName("dlss_mode", "off");
+  rex::cvar::SetFlagByName("fsr_mode", "off");
+  rex::cvar::SetFlagByName("present_effect", "bilinear");
+#endif
   ApplyPostEffectSettings();
   ApplyFieldOfView();
   // The free camera takes the controller away, never start in it.
@@ -712,7 +727,7 @@ void BurstLimitOnlineInputDelay(PPCRegister& r11, PPCCRRegister& cr6) {
 // (0x8221933C): real seconds instead.
 void BurstLimitPlayTime(PPCRegister& r31) {
   if (rex::perf::IsLatencyWindowOpen()) {
-    // Latency probe (latency_log): the frame player 1's action changes after
+    // Latency log (latency_log): the frame player 1's action changes after
     // a press. Player table 0x84239C10, fighter = *(player + 44), action at
     // fighter + 0x750.
     static uint32_t last_action = 0;

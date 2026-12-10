@@ -9,6 +9,18 @@ project(burstlimit LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    add_compile_options("/clang:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
+    set(UWP_STORE_LIB_DIR "" CACHE PATH "Visual C++ Store libraries")
+    if(NOT EXISTS "${UWP_STORE_LIB_DIR}/msvcprt.lib")
+        message(FATAL_ERROR "Set UWP_STORE_LIB_DIR to the Visual C++ x64 store library directory")
+    endif()
+    link_directories(BEFORE "${UWP_STORE_LIB_DIR}")
+endif()
+
 if(NOT REXSDK_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/rexglue-sdk/CMakeLists.txt")
     set(REXSDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/rexglue-sdk" CACHE PATH
         "Path to rexglue-sdk source tree")
@@ -53,17 +65,25 @@ set(BURSTLIMIT_SOURCES
     src/burstlimit_training.cpp
     src/burstlimit_widescreen.cpp
 )
+if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
+    list(REMOVE_ITEM BURSTLIMIT_SOURCES src/burstlimit_discord.cpp)
+    list(APPEND BURSTLIMIT_SOURCES src/burstlimit_discord_uwp.cpp)
+endif()
 
 if(WIN32)
-    # Exe / window / taskbar icon.
-    enable_language(RC)
-    list(APPEND BURSTLIMIT_SOURCES res/burstlimit.rc)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
+        enable_language(RC)
+        list(APPEND BURSTLIMIT_SOURCES res/burstlimit.rc)
+    endif()
     add_executable(burstlimit WIN32 ${BURSTLIMIT_SOURCES})
 else()
     add_executable(burstlimit ${BURSTLIMIT_SOURCES})
 endif()
 
 rexglue_setup_target(burstlimit GPU_PLUGINS xenos)
+if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
+    target_compile_options(burstlimit PRIVATE /clang:-fchar8_t)
+endif()
 
 # Online version string: the lobby only lists rooms between identical strings.
 # Release tag + git hash; a build id when the tree isn't a git checkout (point
@@ -108,29 +128,34 @@ target_compile_definitions(burstlimit PRIVATE "BURSTLIMIT_VERSION=\"${_bl_versio
 
 # ReXGlue UI sources use ImGui directly.
 target_link_libraries(burstlimit PRIVATE imgui::imgui)
+if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
+    target_link_libraries(burstlimit PRIVATE WindowsApp)
+endif()
 # stb_image's zlib decoder (save import reads compressed zips).
 target_include_directories(burstlimit PRIVATE "${REXSDK_DIR}/thirdparty/stb")
 # nlohmann/json (the start screen reads the lobby's room list).
 target_include_directories(burstlimit PRIVATE "${REXSDK_DIR}/thirdparty/inja/third_party/include")
-if(WIN32)
+if(WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
     target_link_libraries(burstlimit PRIVATE shell32)
 endif()
-
-# Download HD Texture Pack: extracts .rar (RAR5) / .zip / .7z in the game with libarchive (BSD
-# licence) - Windows 10's own tar.exe has no RAR5 and Wine / Proton have no tar.exe. Point
-# BURSTLIMIT_LIBARCHIVE_ROOT at a static libarchive, e.g. vcpkg's
-# "libarchive[core,lzma]:x64-windows-static-md" (C:/vcpkg/installed/x64-windows-static-md).
-# Without it the system tar.exe is used.
-set(BURSTLIMIT_LIBARCHIVE_ROOT "" CACHE PATH "Static libarchive prefix (include/, lib/archive.lib, zlib.lib, lzma.lib)")
+set(BURSTLIMIT_LIBARCHIVE_ROOT "" CACHE PATH "Static libarchive prefix")
+if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore" AND NOT BURSTLIMIT_LIBARCHIVE_ROOT)
+    set(BURSTLIMIT_LIBARCHIVE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/out/deps/libarchive-uwp" CACHE PATH "Static libarchive prefix" FORCE)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore" AND
+   NOT EXISTS "${BURSTLIMIT_LIBARCHIVE_ROOT}/lib/archive.lib")
+    message(FATAL_ERROR "Run uwp/build_libarchive.ps1 before configuring the UWP build")
+endif()
 if(WIN32 AND BURSTLIMIT_LIBARCHIVE_ROOT)
     target_include_directories(burstlimit PRIVATE "${BURSTLIMIT_LIBARCHIVE_ROOT}/include")
     target_compile_definitions(burstlimit PRIVATE BURSTLIMIT_HAVE_LIBARCHIVE LIBARCHIVE_STATIC)
-    target_link_libraries(burstlimit PRIVATE
-        "${BURSTLIMIT_LIBARCHIVE_ROOT}/lib/archive.lib"
-        "${BURSTLIMIT_LIBARCHIVE_ROOT}/lib/zlib.lib"
-        "${BURSTLIMIT_LIBARCHIVE_ROOT}/lib/lzma.lib"
-        bcrypt advapi32 crypt32)
-    message(STATUS "HD texture pack extraction: libarchive (${BURSTLIMIT_LIBARCHIVE_ROOT})")
+    target_link_libraries(burstlimit PRIVATE "${BURSTLIMIT_LIBARCHIVE_ROOT}/lib/archive.lib" bcrypt)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
+        target_link_libraries(burstlimit PRIVATE
+            "${BURSTLIMIT_LIBARCHIVE_ROOT}/lib/zlib.lib"
+            "${BURSTLIMIT_LIBARCHIVE_ROOT}/lib/lzma.lib"
+            advapi32 crypt32)
+    endif()
 endif()
 target_include_directories(burstlimit PRIVATE "${CMAKE_BINARY_DIR}/rexglue-sdk/include")
 

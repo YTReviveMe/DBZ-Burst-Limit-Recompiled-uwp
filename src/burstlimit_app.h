@@ -8,8 +8,12 @@
 #include <utility>
 #include <vector>
 #include <windows.h>
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+#include <SDL3/SDL_system.h>
+#endif
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/rex_app.h>
 #include <rex/ui/keybinds.h>
@@ -210,6 +214,7 @@ class BurstlimitApp : public rex::ReXApp {
   // start screen (burstlimit_launcher.cpp) first, unless it's turned off.
   std::optional<rex::PathConfig> OnFinalizePaths(
       const rex::PathConfig& defaults, std::function<void(rex::PathConfig)> resume) override {
+    BurstLimitTexPackChooseStorage(ExeDirectory());
     if (!imgui_drawer()) {
       return defaults;
     }
@@ -235,7 +240,7 @@ class BurstlimitApp : public rex::ReXApp {
       return std::nullopt;
     }
     installer_ = BurstLimitCreateInstaller(
-        imgui_drawer(), ExeDirectory() / L"game_data_root",
+        imgui_drawer(), InstallDirectory(),
         [this, defaults, resume](std::filesystem::path root) {
           rex::PathConfig paths = defaults;
           paths.game_data_root = std::move(root);
@@ -322,9 +327,14 @@ class BurstlimitApp : public rex::ReXApp {
       item.help = std::move(help);
       return item;
     };
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
     const std::vector<std::string> fsr_effects = {"fsr", "fsr2", "fsr3"};
+#endif
 
     menu.title = "RECOMP SETTINGS";
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+    menu.visible_rows = 9;
+#endif
     // The game's own look: its menu font, its main menu box with the Options
     // panels' black bars and its buttons (BurstLimitMenuArt), once read from
     // the game's files.
@@ -432,6 +442,7 @@ class BurstlimitApp : public rex::ReXApp {
 
     rex::ui::QuickMenuSection& display = menu.sections.emplace_back();
     display.title = "DISPLAY";
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
     display.items.push_back(toggle("Fullscreen", "fullscreen", "Borderless fullscreen."));
     Item& window_size = display.items.emplace_back(choice(
         "Window size", "window_size",
@@ -441,11 +452,11 @@ class BurstlimitApp : public rex::ReXApp {
         "The window's size when Fullscreen is off. Applies right away."));
     window_size.shown_if_cvar = "fullscreen";
     window_size.shown_if_values = {"false"};
+#endif
     display.items.push_back(toggle(
         "Keep aspect ratio", "present_letterbox",
-        "On: black bars when the window or screen isn't the picture's shape (16:9, or the "
-        "Aspect ratio below). Off: the picture is stretched to fill it (for example a 4:3 "
-        "screen)."));
+        "Keeps the picture's shape when it differs from the screen. Off stretches it to fill the screen."));
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
     display.items.push_back(choice(
         "Aspect ratio", "aspect_ratio",
         {{"16:9", "16:9 (original)"}, {"21:9", "21:9 ultrawide"}, {"32:9", "32:9 super ultrawide"},
@@ -459,6 +470,7 @@ class BurstlimitApp : public rex::ReXApp {
         "Where the battle HUD goes in a wider picture."));
     wide_hud.shown_if_cvar = "aspect_ratio";
     wide_hud.shown_if_values = {"21:9", "32:9", "auto"};
+#endif
     display.items.push_back(toggle(
         "HUD", "show_hud",
         "Off hides the fight's HUD (life and Ki gauges, portraits, prompts) during play, like "
@@ -466,36 +478,39 @@ class BurstlimitApp : public rex::ReXApp {
     display.items.push_back(choice(
         "Graphics preset", "graphics_preset",
         {{"custom", "Custom"},
-         {"low_end", "Low-end PC (960x540)"},
+         {"low_end", "Low (960x540)"},
          {"lowest", "Lowest (640x360)"}},
-        "For laptops and weak GPUs, everything at once: the 1280x720 Resolution drawn at "
-        "960x540 or 640x360 (Lower resolution), NVIDIA DLSS / AMD FSR and the picture filters "
-        "off, the blur EFFECTS off, at most 60 FPS. Changing one of those afterwards shows "
-        "Custom again."));
+        "Renders at 960x540 or 640x360, disables blur effects and limits the frame rate to 60 FPS. "
+        "Changing an individual setting returns to Custom."));
     // By the height (any resolution in the native renderer); the whole scale
     // follows it (burstlimit_patches.cpp), a wider picture raises the X scale
     // with it (burstlimit_widescreen.cpp).
-    display.items.push_back(choice(
-        "Resolution", "draw_resolution_height",
-        {{"720", "1280x720 (720p)"},
-         {"1080", "1920x1080 (1080p)"},
-         {"1440", "2560x1440 (1440p)"},
-         {"2160", "3840x2160 (4K)"},
-         {"2880", "5120x2880 (5K)"},
-         {"3240", "5760x3240 (6K)"},
-         {"4320", "7680x4320 (8K)"}},
+    Choices resolutions = {{"720", "1280x720 (720p)"},
+                           {"1080", "1920x1080 (1080p)"},
+                           {"1440", "2560x1440 (1440p)"}};
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
+    resolutions.insert(resolutions.end(), {{"2160", "3840x2160 (4K)"},
+                                           {"2880", "5120x2880 (5K)"},
+                                           {"3240", "5760x3240 (6K)"},
+                                           {"4320", "7680x4320 (8K)"}});
+    const char* resolution_help =
         "The resolution the game renders at, or that NVIDIA DLSS / AMD FSR (GRAPHICS) upscale "
         "to (its height - a wider picture renders wider too). Higher is sharper but needs a "
         "faster GPU; 6K and 8K need a lot of video memory. 1080p and 6K: Native renderer only - "
         "the Emulated renderer renders whole steps of 720p, so it draws them at 2560x1440 and "
-        "6400x3600."));
+        "6400x3600.";
+#else
+    const char* resolution_help =
+        "The resolution the game renders at. Higher resolutions use more video memory.";
+#endif
+    display.items.push_back(choice("Resolution", "draw_resolution_height",
+                                   std::move(resolutions), resolution_help));
     // Below 1280x720 (draw_resolution_percent): only at the 1x Resolution.
     Item& low_resolution = display.items.emplace_back(choice(
         "Lower resolution", "draw_resolution_percent",
         {{"100", "Off"}, {"75", "960x540 (75%)"}, {"50", "640x360 (50%)"}},
-        "For slow PCs: renders the game below 1280x720 and stretches it to the window, for more "
-        "FPS on a weak GPU (the picture gets softer). Off while NVIDIA DLSS or AMD FSR (GRAPHICS) "
-        "is on."));
+        "Renders the game below 1280x720 and stretches it to the screen. Lower settings "
+        "may improve FPS but soften the picture."));
     low_resolution.shown_if_cvar = "draw_resolution_scale_x";
     low_resolution.shown_if_values = {"1"};
     display.items.push_back(choice(
@@ -517,7 +532,7 @@ class BurstlimitApp : public rex::ReXApp {
         "latency, tearing)."));
     display.items.push_back(toggle(
         "Show FPS", "debug_overlay",
-        "Frame rate, frame time, render resolution and upscaler in a corner (F3)."));
+        "Frame rate, frame time, render resolution and upscaler in a corner."));
     Item& fps_position = display.items.emplace_back(choice(
         "FPS position", "debug_overlay_position",
         {{"top-left", "Top left"},
@@ -546,6 +561,7 @@ class BurstlimitApp : public rex::ReXApp {
 
     rex::ui::QuickMenuSection& graphics = menu.sections.emplace_back();
     graphics.title = "GRAPHICS";
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
     graphics.items.push_back(choice(
         "NVIDIA DLSS", "dlss_mode",
         {{"off", "Off"},
@@ -591,10 +607,12 @@ class BurstlimitApp : public rex::ReXApp {
     fsr_scene_sharpness.shown_if_cvar = "fsr_mode";
     fsr_scene_sharpness.shown_if_values = {"native_aa", "quality", "balanced", "performance",
                                            "ultra_performance"};
+#endif
     graphics.items.push_back(choice(
         "Anti-aliasing", "swap_post_effect",
         {{"none", "Off"}, {"fxaa", "FXAA"}, {"fxaa_extreme", "FXAA (strong)"}},
         "Smooths jagged edges. Softens the image a little."));
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
     graphics.items.push_back(choice(
         "Sharpen / upscale", "present_effect",
         {{"bilinear", "Off"},
@@ -633,19 +651,26 @@ class BurstlimitApp : public rex::ReXApp {
     fsr_sharpness.format = "%.0f%%";
     fsr_sharpness.shown_if_cvar = "present_effect";
     fsr_sharpness.shown_if_values = fsr_effects;
+#endif
     graphics.items.push_back(choice(
         "Texture filtering", "anisotropic_override",
         {{"-1", "Game"}, {"1", "1x"}, {"2", "2x"}, {"3", "4x"}, {"4", "8x"}, {"5", "16x"}},
         "Keeps textures sharp when seen at an angle, like the floor."));
     Item& texture_detail = graphics.items.emplace_back(
         number("Texture detail", "texture_lod_bias", -2.0, 0.0, 0.25,
-               "Sharper textures on distant surfaces. NVIDIA recommends -1 with DLSS (its "
-               "lower render resolution is made up for by itself); without DLSS, below -0.5 "
-               "can shimmer."));
+               "Sharper textures on distant surfaces. Values below -0.5 can shimmer."));
     texture_detail.format = "%.2f";
     graphics.items.push_back(toggle(
         "Texture pack", "texture_replace_enabled",
-        "HD textures from the textures\\replace folder next to burstlimit.exe."));
+        "HD textures from the selected pack folder."));
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+    graphics.items.push_back(choice(
+        "HD pack storage", "texture_folder",
+        {{rex::path_to_utf8(ExeDirectory() / L"textures"), "App storage"},
+         {"E:/BurstLimit/textures", "External E:"}},
+        "Select where HD textures and their fast-loading copy are kept. "
+        "Choose the location before downloading. Restart after changing it."));
+#endif
     Item& preload = graphics.items.emplace_back(toggle(
         "Preload textures", "texture_replace_preload",
         "Loads the whole texture pack into memory at startup, so textures don't stutter the "
@@ -659,11 +684,12 @@ class BurstlimitApp : public rex::ReXApp {
       pack_download.label = "Download HD Texture Pack";
       pack_download.action_label = "Download";
       pack_download.help =
-          "Downloads the HD texture pack into textures\\replace, checks it and prepares it for "
-          "fast loading (one time). You can keep playing meanwhile; restart the game to see it.";
+          "Downloads the HD texture pack into the selected storage location, checks it and "
+          "prepares it for fast loading. Restart the game to see it.";
       pack_download.action = [](const std::string&) {
         BurstLimitTexPackStart([] { rex::ReXApp::SaveConfigCommand(); });
       };
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
       Item& pack_page = graphics.items.emplace_back();
       pack_page.kind = Item::Kind::kAction;
       pack_page.label = "HD Texture Pack link";
@@ -673,6 +699,7 @@ class BurstlimitApp : public rex::ReXApp {
           "Google Drive's daily limit). Extract the archive's replace folder into the game's "
           "textures folder (textures\\replace), then turn Texture pack on.";
       pack_page.action = [](const std::string&) { BurstLimitTexPackOpenPage(); };
+#endif
     }
     // The pack's download / fast copy, while there's something to tell.
     graphics.status = []() -> rex::ui::QuickMenuStatus {
@@ -770,10 +797,12 @@ class BurstlimitApp : public rex::ReXApp {
     game.items.push_back(toggle(
         "Menu sounds", "menu_sounds",
         "The game's own sounds in this menu and the start screen."));
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
     game.items.push_back(toggle(
         "Discord status", "discord_presence",
         "Shows on your Discord profile that you're playing, and what: the menus, Z Chronicles, "
         "Training, Versus or online. Needs the Discord app running on this PC."));
+#endif
     game.items.push_back(toggle(
         "Free camera", "free_camera",
         "Fly the camera, also in cinematics (Y in this menu): left stick moves, right stick "
@@ -912,17 +941,31 @@ class BurstlimitApp : public rex::ReXApp {
   }
 
   static std::filesystem::path ExeDirectory() {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+    if (const char* path = SDL_GetWinRTFSPath(SDL_WINRT_PATH_LOCAL_FOLDER)) {
+      return std::filesystem::u8path(path);
+    }
+    return {};
+#else
     wchar_t exe_path[MAX_PATH] = {};
     const DWORD length = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
     if (length == 0 || length >= MAX_PATH) {
       return std::filesystem::current_path();
     }
     return std::filesystem::path(exe_path).parent_path();
+#endif
+  }
+
+  static std::filesystem::path InstallDirectory() {
+    return ExeDirectory() / L"game_data_root";
   }
 
   // Portable build: always load game files beside burstlimit.exe.
   // This intentionally ignores stale game_data_root values from old configs.
   void OnConfigurePaths(rex::PathConfig& paths) override {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+    paths.config_path = ExeDirectory() / L"burstlimit.toml";
+#endif
     wchar_t exe_path[MAX_PATH] = {};
     const DWORD length = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
 
@@ -930,15 +973,27 @@ class BurstlimitApp : public rex::ReXApp {
       return;
     }
 
-    const auto local_game_root =
-        std::filesystem::path(exe_path).parent_path() / L"game_data_root";
+    if (!paths.game_data_root.empty()) {
+      return;
+    }
 
-    // The folder next to the executable, unless --game_data_root (or the
-    // config) names another one.
-    if (paths.game_data_root.empty() &&
-        std::filesystem::exists(local_game_root / L"default.xex")) {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+    for (const auto& root : {std::filesystem::path(L"E:\\BurstLimit"),
+                             std::filesystem::path(L"D:\\developmentfiles\\BurstLimit"),
+                             ExeDirectory()}) {
+      for (const auto& game_root : {root / L"game_data_root", root}) {
+        if (std::filesystem::exists(game_root / L"default.xex")) {
+          paths.game_data_root = game_root;
+          return;
+        }
+      }
+    }
+#else
+    const auto local_game_root = ExeDirectory() / L"game_data_root";
+    if (std::filesystem::exists(local_game_root / L"default.xex")) {
       paths.game_data_root = local_game_root;
     }
+#endif
   }
 
  private:

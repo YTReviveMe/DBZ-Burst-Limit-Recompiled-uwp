@@ -65,7 +65,9 @@
 #include <rex/system/thread_state.h>
 #include <rex/thread/mutex.h>
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <timeapi.h>
 #include <tlhelp32.h>
@@ -376,10 +378,10 @@ std::string BlobDiff(const std::vector<uint8_t>& want, const std::vector<uint8_t
 constexpr uint32_t kDefaultSteps = 4 | 8 | 16 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 16384;
 
 std::vector<uint32_t> g_resim_skip;
-std::vector<uint32_t> g_resim_draw;  // draw task callbacks a resim runs too (rb2_resim_draw)  // update task callbacks a re-simulated frame leaves out (rb2_skip)
+std::vector<uint32_t> g_resim_draw;
 bool g_in_resim = false;
-int g_diff_fx_left = 0;  // R40 diagnostics (rb2_diff_fx)
-int g_trace = 0;  // the first rewinds log every step (hang hunting)
+int g_diff_fx_left = 0;
+int g_log_rewind = 0;
 bool FxBandTask(uint32_t prio, uint32_t cb) {
   return ((prio >> 24) == 0x2C && cb != 0x82141C80) || cb == 0x82145E98 || cb == 0x821F2BB0 || cb == 0x82161BC8 ||
          std::find(g_resim_draw.begin(), g_resim_draw.end(), cb) != g_resim_draw.end();
@@ -564,10 +566,9 @@ std::mutex g_job_class_mutex;
 std::unordered_map<uint32_t, uint8_t> g_job_class;  // job object -> the pusher's write class
 std::map<std::pair<uint32_t, uint8_t>, int64_t> g_job_vt_stats;  // (vtable, class) -> pushes (diagnostics)
 REXCVAR_DEFINE_BOOL(rb2_hold_pool, true, "Debug", "Rollback (rollback3): hold the job pool lock while frames are logged / restored");
-// Diagnostics (rb2_pool_trace frames): the job pool's words at each step.
-REXCVAR_DEFINE_INT32(rb2_pool_trace, 0, "Debug", "Rollback (rollback3): log the job pool's state for the first N engine frames");
+REXCVAR_DEFINE_INT32(rb2_pool_log_frames, 0, "Debug", "Rollback (rollback3): log the job pool's state for the first N engine frames");
 rex::memory::Memory* g_mem_dump = nullptr;
-void PoolTrace(rex::memory::Memory* m, const char* what, int64_t frame) {
+void LogPoolState(rex::memory::Memory* m, const char* what, int64_t frame) {
   std::string w;
   for (uint32_t off : {4u, 8u, 152u, 160u, 16552u, 16556u, 16560u, 16564u, 16568u, 16572u, 16576u, 16580u, 16584u, 16588u, 16592u,
                        22748u, 22752u, 22756u, 22760u, 22764u, 22768u})
@@ -576,7 +577,7 @@ void PoolTrace(rex::memory::Memory* m, const char* what, int64_t frame) {
   w += fmt::format(" cs={:08X}/{:08X}/{:08X}/{:08X}", U32(m, kJobPool + 24 + 16), U32(m, kJobPool + 24 + 20), U32(m, kJobPool + 24 + 24), U32(m, kJobPool + 24 + 12));
   REXLOG_WARN("[RB2] pool {} frame {}:{}", what, frame, w);
 }
-// MEASURED (g11, pool trace): another thread pushes jobs into this pool too (the lock's owner was not the
+// MEASURED (g11, pool log): another thread pushes jobs into this pool too (the lock's owner was not the
 // main thread, count 1 at a frame's log right after the idle wait). So the hold takes the lock only when
 // the pool is empty and no worker is awake (retrying up to 50 ms); otherwise the log is "not quiet".
 bool g_pool_quiet = true;
@@ -585,7 +586,7 @@ int64_t g_pool_hold_retries = 0;
 void PoolDump(const char* why) {
   rex::memory::Memory* m = g_mem_dump;
   if (!m) return;
-  PoolTrace(m, why, -1);
+  LogPoolState(m, why, -1);
   std::string q;
   for (uint32_t list : {kJobPool + 16576, kJobPool + 22748}) {  // circular lists with a sentinel node
     q += fmt::format(" list@{:08X}:", list);
@@ -960,7 +961,7 @@ void TestsTick(rex::memory::Memory* m) {
 REXCVAR_DEFINE_INT32(rb2_sync, 0, "Debug", "Rollback sync test: rewind 1..N frames every rb2_every updates (0 off)");
 REXCVAR_DEFINE_INT32(rb2_every, 30, "Debug", "Rollback sync test: updates between rewinds");
 REXCVAR_DEFINE_STRING(rb2_skip, "0x82146A90,0x8214AA88,0x82149C50", "Debug", "Rollback sync test: update task callbacks a resim leaves out (they run with the cosmetic RNG)");
-REXCVAR_DEFINE_INT32(rb2_trace, 0, "Debug", "Rollback sync test: log every step of the first N rewinds");
+REXCVAR_DEFINE_INT32(rb2_log_rewinds, 0, "Debug", "Rollback sync test: log every step of the first N rewinds");
 REXCVAR_DEFINE_STRING(rb2_exclude, "0x83600000-0x83940000,0x40006000-0x40100000,0x8437E800-0x8437EE00,0x839CC000-0x839CE000,0x83A4E000-0x840D6000,0xBF000000-0xC0000000,0xDF000000-0xE0000000,0xFF000000-0xFFFFF000", "Debug", "Rollback sync test: guest ranges never rewound (a-b,...)");
 REXCVAR_DEFINE_BOOL(rb2_mask, false, "Debug", "Rollback sync test: a rewind keeps the words the draw / other threads changed during calibration");
 REXCVAR_DEFINE_BOOL(rb2_fxband, true, "Debug", "Rollback sync test: a resim runs the effects' draw halves too");
@@ -1035,6 +1036,9 @@ REXCVAR_DEFINE_BOOL(rb2_crash_first_chance_filter, true, "Debug",
 // review L6: the list is built once (at the crash handlers' install, or at the first engine start if that comes
 // first); a crash record reading it on another thread never sees it half rebuilt
 void CacheModules() {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  return;
+#else
   static std::atomic<bool> built{false};
   if (built.load() && REXCVAR_GET(rb2_crash_first_chance_filter)) return;
   HMODULE mods[512];
@@ -1049,6 +1053,7 @@ void CacheModules() {
     K32GetModuleBaseNameA(GetCurrentProcess(), mods[k], name, MAX_PATH);
     g_modules.emplace_back(uint64_t(mi.lpBaseOfDll), uint64_t(mi.lpBaseOfDll) + mi.SizeOfImage, name);
   }
+#endif
 }
 inline std::string ModOf(uint64_t a) {
   for (const auto& [lo, hi, name] : g_modules)
@@ -1080,12 +1085,16 @@ void OpenHangRaw() {
   std::snprintf(g_hang_raw_path, sizeof(g_hang_raw_path), "%s", path.c_str());
 }
 void RawOut(const char* text) {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  OutputDebugStringA(text);
+#else
   if (g_hang_raw == INVALID_HANDLE_VALUE && g_hang_raw_path[0])
     g_hang_raw = CreateFileA(g_hang_raw_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
                              FILE_ATTRIBUTE_NORMAL, nullptr);
   if (g_hang_raw == INVALID_HANDLE_VALUE) return;
   DWORD written = 0;
   WriteFile(g_hang_raw, text, DWORD(std::strlen(text)), &written, nullptr);
+#endif
 }
 const char* ModNameRaw(uint64_t a, uint64_t* off) {  // no allocation (g_modules filled at the start)
   for (const auto& [lo, hi, name] : g_modules)
@@ -1096,6 +1105,9 @@ const char* ModNameRaw(uint64_t a, uint64_t* off) {  // no allocation (g_modules
 DWORD g_thread_ids[512];
 int g_thread_count = 0;
 void CacheThreadIds() {  // outside any hang: the snapshot allocates from the process heap
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  return;
+#else
   HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
   if (snap == INVALID_HANDLE_VALUE) return;
   THREADENTRY32 te = {};
@@ -1105,9 +1117,13 @@ void CacheThreadIds() {  // outside any hang: the snapshot allocates from the pr
     if (te.th32OwnerProcessID == GetCurrentProcessId()) g_thread_ids[n++] = te.th32ThreadID;
   CloseHandle(snap);
   g_thread_count = n;
+#endif
 }
 template <typename F>
 void DumpAllThreadsRaw(F guest_of) {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  return;
+#else
   static char buf[8192];
   const DWORD self = GetCurrentThreadId();
   // the main thread first, then the rest (newest threads first: the guest threads were made after the host ones)
@@ -1187,9 +1203,13 @@ void DumpAllThreadsRaw(F guest_of) {
     RawOut(buf);
   }
   RawOut("---- end of thread dump\r\n");
+#endif
 }
 // hang reports also go straight to <log_file>.hang.txt (WinAPI, no logger: the logger can be what is stuck)
 void HangOut(const std::string& line) {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  REXLOG_WARN("{}", line);
+#else
   std::string path = rex::cvar::GetFlagByName("log_file");
   if (path.empty()) path = "rb2_hang";
   path += ".hang.txt";
@@ -1201,9 +1221,13 @@ void HangOut(const std::string& line) {
   WriteFile(f, text.data(), DWORD(text.size()), &written, nullptr);
   CloseHandle(f);
   REXLOG_WARN("{}", line);  // last: the logger may be what is stuck
+#endif
 }
 template <typename F>
 void DumpAllThreads(F guest_of) {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  return;
+#else
   HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
   if (snap == INVALID_HANDLE_VALUE) return;
   THREADENTRY32 te = {};
@@ -1276,6 +1300,7 @@ void DumpAllThreads(F guest_of) {
     REXLOG_WARN("[RB2] HANG {} registered locks, {} not free", locks.size(), held);
   }
   rex::FlushLogging();
+#endif
 }
 // rollback3: guest call chain of a faulting thread (first-chance access violation in guest code), logged
 // once per thread kind - the SDK's crash line only gives lr.
@@ -1495,6 +1520,9 @@ LONG WINAPI CrashFilter(PEXCEPTION_POINTERS ep) {
 // fault anywhere else is left to the unhandled-exception filter (it is recorded only if nobody handles it).
 uint64_t g_own_lo[3] = {}, g_own_hi[3] = {};
 void CacheOwnModules() {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  return;
+#else
   const char* names[3] = {nullptr, "rexruntime.dll", "rexgpu-xenos.dll"};
   for (int k = 0; k < 3; ++k) {
     HMODULE h = names[k] ? GetModuleHandleA(names[k]) : GetModuleHandleA(nullptr);
@@ -1504,6 +1532,7 @@ void CacheOwnModules() {
       g_own_hi[k] = g_own_lo[k] + mi.SizeOfImage;
     }
   }
+#endif
 }
 bool OwnCode(uint64_t rip) {
   for (int k = 0; k < 3; ++k)
@@ -1537,6 +1566,7 @@ void CrashInstall() {
   SetUnhandledExceptionFilter(CrashFilter);
   // also the LAST vectored handler: an access violation the SDK's handler (MMIO, write watches) didn't take is
   // about to kill the process - on49 the top-level filter never ran (something replaces it)
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
   AddVectoredExceptionHandler(0, [](PEXCEPTION_POINTERS ep) -> LONG {
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
     const bool fatal = code == EXCEPTION_ACCESS_VIOLATION ||
@@ -1550,6 +1580,7 @@ void CrashInstall() {
     if (fatal) CrashRecord("exception (last vectored handler)", ep->ContextRecord, ep->ExceptionRecord);
     return EXCEPTION_CONTINUE_SEARCH;
   });
+#endif
   if (REXCVAR_GET(rb2_crash_record)) {
     std::signal(SIGABRT, [](int) { AbortRecord("abort (REX_FATAL / assert / std::abort)"); });
     std::set_terminate([]() {
@@ -1605,6 +1636,9 @@ void CrashTestTick(bool main_thread) {
 std::atomic<bool> g_dump_request{false};
 REXCVAR_DEFINE_INT32(rb2_dump_frame, 0, "Debug", "Rollback (rollback3): dump every guest thread's call chain at this engine frame (and 600 frames later), 0 off");
 void WatchMain() {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  return;
+#else
   BuildFuncTable();
   static std::vector<std::pair<uintptr_t, uint32_t>> table;
   table = g_func_table;
@@ -1697,6 +1731,7 @@ void WatchMain() {
     CloseHandle(th);
     ++reported;
   }
+#endif
 }
 
 rex::memory::Memory* g_mem = nullptr;
@@ -2026,10 +2061,10 @@ void RngOut(rex::memory::Memory* m) { (void)m; g_fight_window.store(false); }
 void RunTasksPass(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base, uint32_t list, const std::vector<uint32_t>& tasks) {
   if (tasks.empty()) return;
   uint32_t prev = 0;
-  if (REXCVAR_GET(rb2_trace) > 0) {  // diagnostic: one pass per task, the running task known
+  if (REXCVAR_GET(rb2_log_rewinds) > 0) {  // diagnostic: one pass per task, the running task known
     for (uint32_t task : tasks) {
       g_cur_cb = U32(m, task + 32);
-      if (g_in_resim && g_trace) { REXLOG_WARN("[RB2] step task cb {:08X}", g_cur_cb); rex::FlushLogging(); }
+      if (g_in_resim && g_log_rewind) { REXLOG_WARN("[RB2] step task cb {:08X}", g_cur_cb); rex::FlushLogging(); }
       ctx.r3.u64 = list; ctx.r4.u64 = task; ctx.r5.u64 = 0;
       sub_82122450(ctx, base);
       ctx.r3.u64 = list;
@@ -2076,7 +2111,7 @@ void RealUpdate(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base, uint32_t
 // the draw pass, the frame end (render hand-off) and the waits.
 
 void T(const char* what) {
-  if (g_trace > 0) {
+  if (g_log_rewind > 0) {
     REXLOG_WARN("[RB2] step {}", what);
     rex::FlushLogging();
   }
@@ -2130,7 +2165,7 @@ void ResimFrame(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base) {
       RngIn(m);
     } else if (REXCVAR_GET(rb2_fxband)) {  // the effects' draw halves (their update halves need them), cosmetic RNG
       T("fx band");
-      if (g_trace) {
+      if (g_log_rewind) {
         int walked = 0, index = 0;
         for (uint32_t task = U32(m, list + 32); task && ++walked < 1024; task = U32(m, task + 40)) {
           const uint32_t prio = U32(m, task + 24), cb = U32(m, task + 32);
@@ -2159,7 +2194,7 @@ void Rewind(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base, int n) {
   const Image& target = s.ring[(now - n) % kRing];
   const Image& expect = s.ring[now % kRing];
   if (target.frame != now - n || expect.frame != now) return;
-  g_trace = s.rewinds < REXCVAR_GET(rb2_trace) ? 1 : 0;
+  g_log_rewind = s.rewinds < REXCVAR_GET(rb2_log_rewinds) ? 1 : 0;
   T("rewind");
   const double rw = WaitRender(m, 50) + WaitWorkers(m, 50);
   const size_t late = LateScan();
@@ -2673,7 +2708,7 @@ void TrkEndFrameBody(int64_t frame, bool keep) {
   t.log_ms += Ms(a, Clock::now());
 }
 
-// online rollback trace: the first rollbacks of a session and every one in the last frames before a pause
+// online rollback log: the first rollbacks of a session and every one in the last frames before a pause
 bool verify_online_log_done(int n, int64_t to) {
   static int shown = 0;
   if (shown < 3000) { ++shown; REXLOG_INFO("[RB2] rollback at frame {} to {} (depth {})", s.frame, to, n); }
@@ -2683,6 +2718,9 @@ bool verify_online_log_done(int n, int64_t to) {
 // read the fight's memory on their own; paused (OS suspend) while a rewind restores and resimulates
 std::vector<DWORD> g_render_tids;
 void FindRenderThreads() {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  g_render_tids.clear();
+#else
   g_render_tids.clear();
   HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
   if (snap == INVALID_HANDLE_VALUE) return;
@@ -2712,6 +2750,7 @@ void FindRenderThreads() {
   }
   CloseHandle(snap);
   Log(fmt::format("render-side threads found: {}", g_render_tids.size()));
+#endif
 }
 // cooperative park of the render loop thread (rb2_park_render): it waits at its loop head while a rewind runs
 std::atomic<int> g_park_req{0}, g_parked{0};
@@ -3516,7 +3555,7 @@ bool TrkRewind(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base, int n, bo
   hold.reset();
   interrupt_gate.reset();
   render_park.reset();  // the resim runs with the render loop going again (the effects code waits on it)
-  if (now < REXCVAR_GET(rb2_pool_trace) || t.rewinds + t.online_rewinds < 2) PoolDump("restored");
+  if (now < REXCVAR_GET(rb2_pool_log_frames) || t.rewinds + t.online_rewinds < 2) PoolDump("restored");
   g_cosmetic_main = t.cosmetic[(now - n) % kRing];
   const double restore = Ms(a, Clock::now());
   t.restore_ms += restore;
@@ -3541,9 +3580,9 @@ bool TrkRewind(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base, int n, bo
     rb2_d3d_watch = 1;
     ResimFrame(m, ctx, base);
     rb2_d3d_watch = 0;
-    if (now < REXCVAR_GET(rb2_pool_trace) || t.rewinds + t.online_rewinds < 2) PoolDump("resim-end");
+    if (now < REXCVAR_GET(rb2_pool_log_frames) || t.rewinds + t.online_rewinds < 2) PoolDump("resim-end");
     t.wait_ms += WaitWorkers(m, 20);
-    if (now < REXCVAR_GET(rb2_pool_trace)) PoolTrace(m, "resim-idle", f);  // the jobs this resim frame started finish before the next one
+    if (now < REXCVAR_GET(rb2_pool_log_frames)) LogPoolState(m, "resim-idle", f);  // the jobs this resim frame started finish before the next one
     if (REXCVAR_GET(rb2_resim_sleep_us) > 0) {
       const auto until = Clock::now() + std::chrono::microseconds(REXCVAR_GET(rb2_resim_sleep_us));
       while (Clock::now() < until) std::this_thread::yield();
@@ -3971,7 +4010,7 @@ void TrkFrameA(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base) {
   } else {
     t.frame_wait_ms += WaitWorkers(m, 5);  // every frame's log at a quiet moment
   }
-  if (s.frame < REXCVAR_GET(rb2_pool_trace)) PoolTrace(m, "live-log", s.frame);
+  if (s.frame < REXCVAR_GET(rb2_pool_log_frames)) LogPoolState(m, "live-log", s.frame);
   TrkEndFrame(s.frame - 1, was);
   t.blobs[s.frame % kRing] = FpBlob(m);
   t.cosmetic[s.frame % kRing] = g_cosmetic_main;
@@ -5194,7 +5233,7 @@ extern "C" REX_FUNC(sub_820E7020) {
       auto& mp = g_in_resim ? g_rng_resim : g_rng_real[((s.frame % kRing) + kRing) % kRing];
       mp[g_in_resim ? uint32_t(ctx.lr) : (uint32_t(ctx.lr) ^ (uint32_t(uint8_t(g_phase)) << 0)) ]++;
       g_rng_trk[((g_cur_frame % kRing) + kRing) % kRing][uint32_t(ctx.lr)]++;
-      if (!g_in_resim && REXCVAR_GET(rb2_trace) > 0) REXLOG_WARN("[RB2] rng real lr {:08X} phase {} task cb {:08X}", uint32_t(ctx.lr), g_phase, g_cur_cb);
+      if (!g_in_resim && REXCVAR_GET(rb2_log_rewinds) > 0) REXLOG_WARN("[RB2] rng real lr {:08X} phase {} task cb {:08X}", uint32_t(ctx.lr), g_phase, g_cur_cb);
     }
     __imp__sub_820E7020(ctx, base);
     return;
@@ -5725,11 +5764,11 @@ extern "C" int rb2_cri_enter(unsigned int a, PPCContext& c) {
     }
     if (mode >= 2 && IsPlay(a) && (REXCVAR_GET(rb2_sound_settle) & 2)) {
       // the same sound (function, channel, id, mode) the old timeline played up to 4 frames away: shifted, not new
-      Rec probe;
-      probe.fn = a; probe.r3 = c.r3.u64; probe.r4 = c.r4.u64; probe.r5 = c.r5.u64; probe.r6 = c.r6.u64; probe.r7 = c.r7.u64;
+      Rec sound_call;
+      sound_call.fn = a; sound_call.r3 = c.r3.u64; sound_call.r4 = c.r4.u64; sound_call.r5 = c.r5.u64; sound_call.r6 = c.r6.u64; sound_call.r7 = c.r7.u64;
       auto same = [&](const Rec& r) {
-        return r.fn == a && r.r3 == probe.r3 && PlayId(r) == PlayId(probe) && r.blocks.empty() &&
-               (a == kPlayA ? r.r6 == probe.r6 : (r.r4 == probe.r4 && r.r7 == probe.r7));
+        return r.fn == a && r.r3 == sound_call.r3 && PlayId(r) == PlayId(sound_call) && r.blocks.empty() &&
+               (a == kPlayA ? r.r6 == sound_call.r6 : (r.r4 == sound_call.r4 && r.r7 == sound_call.r7));
       };
       const Rec* hit = nullptr;
       int64_t from = 0;
@@ -6267,11 +6306,13 @@ void BurstLimitTimerPeriodSetup() {
   const double res0 = TimerResolutionMs(), sleep0 = MeasureSleep1();
   bool raised = false, unthrottled = false;
   if (REXCVAR_GET(timer_period_1ms)) {
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
     raised = timeBeginPeriod(1) == 0;
     // Windows 11: honour the period also when the window is occluded / in the background
     struct { ULONG Version, ControlMask, StateMask; } state = {1, 0x4 /* IGNORE_TIMER_RESOLUTION */, 0};
     unthrottled = SetProcessInformation(GetCurrentProcess(), static_cast<PROCESS_INFORMATION_CLASS>(4) /* ProcessPowerThrottling */,
                                         &state, sizeof(state)) != 0;
+#endif
   }
   REXLOG_INFO("[Timer] start: timer period {:.2f} ms -> {:.2f} ms, Sleep(1) {:.2f} ms -> {:.2f} ms (timer_period_1ms {}, raised {}, "
               "background throttling off {})",

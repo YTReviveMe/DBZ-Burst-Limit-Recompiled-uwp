@@ -1,0 +1,1527 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f6bf3ba..74dc4be 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -227,5 +227,6 @@ configure_file(
+ # Output directories (multi-config appends /<Config>/ automatically)
+-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
+-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
+-set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
++set(REXGLUE_OUTPUT_DIR "${REXGLUE_ROOT}/out/${REX_PLATFORM}" CACHE PATH "Build output directory")
++set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${REXGLUE_OUTPUT_DIR}")
++set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${REXGLUE_OUTPUT_DIR}")
++set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${REXGLUE_OUTPUT_DIR}")
+ 
+@@ -245,2 +246,5 @@ endif()
+ # Third-party dependencies (vendored sources only)
++if(REXGLUE_SDL3_DIR)
++    find_package(SDL3 REQUIRED CONFIG PATHS "${REXGLUE_SDL3_DIR}" NO_DEFAULT_PATH)
++endif()
+ add_subdirectory(thirdparty)
+diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
+index d1838d0..9096bc2 100644
+--- a/include/rex/graphics/d3d12/command_processor.h
++++ b/include/rex/graphics/d3d12/command_processor.h
+@@ -381,2 +381,3 @@ class D3D12CommandProcessor : public CommandProcessor {
+   void LogDeviceRemovalDiagnostics(ID3D12Device* device, HRESULT reason);
++  void LogPendingSubmissionWork(uint64_t last_completed);
+ 
+@@ -551,2 +552,11 @@ class D3D12CommandProcessor : public CommandProcessor {
+   DeferredCommandList deferred_command_list_;
++  struct SubmissionWork {
++    uint64_t id = 0;
++    uint32_t count = 0;
++    std::array<DeferredCommandList::WorkItem, DeferredCommandList::kRecentWorkCount> recent = {};
++  };
++  std::array<SubmissionWork, 32> recent_submissions_ = {};
++  Microsoft::WRL::ComPtr<ID3D12QueryHeap> work_query_heap_;
++  Microsoft::WRL::ComPtr<ID3D12Resource> work_readback_;
++  Microsoft::WRL::ComPtr<ID3D12Resource> work_clear_buffer_;
+ 
+diff --git a/include/rex/graphics/d3d12/deferred_command_list.h b/include/rex/graphics/d3d12/deferred_command_list.h
+index 8487633..e203f35 100644
+--- a/include/rex/graphics/d3d12/deferred_command_list.h
++++ b/include/rex/graphics/d3d12/deferred_command_list.h
+@@ -14,2 +14,3 @@
+ #include <algorithm>
++#include <array>
+ #include <cstdint>
+@@ -32,2 +33,13 @@ class DeferredCommandList {
+  public:
++  struct WorkItem {
++    uint8_t kind = 0;
++    uint32_t x = 0;
++    uint32_t y = 0;
++    uint32_t z = 0;
++    ID3D12PipelineState* pipeline = nullptr;
++  };
++
++  static constexpr size_t kRecentWorkCount = 256;
++  uint32_t work_count() const { return work_count_; }
++  const std::array<WorkItem, kRecentWorkCount>& recent_work() const { return recent_work_; }
+   DeferredCommandList(const D3D12CommandProcessor& command_processor,
+@@ -36,3 +48,5 @@ class DeferredCommandList {
+   void Reset();
+-  void Execute(ID3D12GraphicsCommandList* command_list, ID3D12GraphicsCommandList1* command_list_1);
++  void Execute(ID3D12GraphicsCommandList* command_list, ID3D12GraphicsCommandList1* command_list_1,
++               ID3D12QueryHeap* work_query_heap = nullptr, ID3D12Resource* work_readback = nullptr,
++               uint32_t work_query_first = 0);
+ 
+@@ -679,2 +693,4 @@ class DeferredCommandList {
+   std::vector<std::function<void(ID3D12GraphicsCommandList*)>> external_callbacks_;
++  std::array<WorkItem, kRecentWorkCount> recent_work_ = {};
++  uint32_t work_count_ = 0;
+ };
+diff --git a/include/rex/graphics/pipeline/shader/dxbc_translator.h b/include/rex/graphics/pipeline/shader/dxbc_translator.h
+index c6d2dbc..6fc4892 100644
+--- a/include/rex/graphics/pipeline/shader/dxbc_translator.h
++++ b/include/rex/graphics/pipeline/shader/dxbc_translator.h
+@@ -120,3 +120,3 @@ class DxbcShaderTranslator : public ShaderTranslator {
+     // version number (0xYYYYMMDD)!
+-    static constexpr uint32_t kVersion = 0x20260226;
++    static constexpr uint32_t kVersion = 0x20261206;
+ 
+@@ -1113,2 +1113,3 @@ class DxbcShaderTranslator : public ShaderTranslator {
+   uint32_t system_temps_color_[4];
++  uint32_t system_temp_kill_pixel_;
+ 
+diff --git a/include/rex/ui/d3d12/d3d12_provider.h b/include/rex/ui/d3d12/d3d12_provider.h
+index 35035a4..da7b635 100644
+--- a/include/rex/ui/d3d12/d3d12_provider.h
++++ b/include/rex/ui/d3d12/d3d12_provider.h
+@@ -38,2 +38,3 @@ class D3D12Provider : public GraphicsProvider {
+   ID3D12CommandQueue* GetDirectQueue() const { return direct_queue_; }
++  void LogVideoMemoryInfo() const;
+ 
+@@ -153,2 +154,3 @@ class D3D12Provider : public GraphicsProvider {
+   IDXGIFactory2* dxgi_factory_ = nullptr;
++  IDXGIAdapter3* adapter_ = nullptr;
+   ID3D12Device* device_ = nullptr;
+diff --git a/include/rex/ui/overlay/quick_menu.h b/include/rex/ui/overlay/quick_menu.h
+index 68299fb..8b40eab 100644
+--- a/include/rex/ui/overlay/quick_menu.h
++++ b/include/rex/ui/overlay/quick_menu.h
+@@ -196,2 +196,3 @@ struct QuickMenuConfig {
+   std::vector<QuickMenuSection> sections;
++  size_t visible_rows = 0;
+   // Y on the controller turns this boolean cvar on or off and closes the menu,
+@@ -260,2 +261,3 @@ class QuickMenuDialog : public ImGuiDialog {
+   size_t selected_item_ = 0;
++  size_t first_visible_row_ = 0;
+   bool close_requested_ = false;
+diff --git a/include/rex/ui/surface.h b/include/rex/ui/surface.h
+index a302000..266dbab 100644
+--- a/include/rex/ui/surface.h
++++ b/include/rex/ui/surface.h
+@@ -38,2 +38,3 @@ class Surface {
+     kTypeIndex_CAMetalLayer,
++    kTypeIndex_WinRTCoreWindow,
+   };
+@@ -45,2 +46,3 @@ class Surface {
+     kTypeFlag_Win32Hwnd = TypeFlags(1) << kTypeIndex_Win32Hwnd,
++    kTypeFlag_WinRTCoreWindow = TypeFlags(1) << kTypeIndex_WinRTCoreWindow,
+     kTypeFlag_CAMetalLayer = TypeFlags(1) << kTypeIndex_CAMetalLayer,
+diff --git a/include/rex/ui/surface_win.h b/include/rex/ui/surface_win.h
+index 51bb534..b15f1a6 100644
+--- a/include/rex/ui/surface_win.h
++++ b/include/rex/ui/surface_win.h
+@@ -24,2 +24,5 @@
+ #include <windows.h>
++#include <unknwn.h>
++
++struct SDL_Window;
+ 
+@@ -28,2 +31,19 @@ namespace ui {
+ 
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++class WinRTCoreWindowSurface final : public Surface {
++ public:
++  WinRTCoreWindowSurface(IUnknown* window, SDL_Window* sdl_window)
++      : window_(window), sdl_window_(sdl_window) {}
++  TypeIndex GetType() const override { return kTypeIndex_WinRTCoreWindow; }
++  IUnknown* window() const { return window_; }
++
++ protected:
++  bool GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const override;
++
++ private:
++  IUnknown* window_;
++  SDL_Window* sdl_window_;
++};
++#endif
++
+ #if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP | WINAPI_PARTITION_GAMES)
+diff --git a/resources/templates/init/rexglue_cmake.inja b/resources/templates/init/rexglue_cmake.inja
+index 97796d9..2af5773 100644
+--- a/resources/templates/init/rexglue_cmake.inja
++++ b/resources/templates/init/rexglue_cmake.inja
+@@ -116,2 +116,8 @@ endmacro()
+ # names it.
++set(REXGLUE_CODEGEN_EXECUTABLE "" CACHE FILEPATH "Host code generator")
++if(REXGLUE_CODEGEN_EXECUTABLE)
++    set(_rexglue_codegen_command "${REXGLUE_CODEGEN_EXECUTABLE}")
++else()
++    set(_rexglue_codegen_command $<TARGET_FILE:rex::rexglue>)
++endif()
+ add_custom_command(
+@@ -119,3 +125,3 @@ add_custom_command(
+            {{ cmake_var("REXGLUE_ENTRYPOINT_GENERATED_SOURCES") }}
+-    COMMAND $<TARGET_FILE:rex::rexglue> codegen {{ cmake_var("CMAKE_CURRENT_SOURCE_DIR") }}/{{ names.original }}_manifest.toml
++    COMMAND ${_rexglue_codegen_command} codegen {{ cmake_var("CMAKE_CURRENT_SOURCE_DIR") }}/{{ names.original }}_manifest.toml
+     DEPFILE "{{ cmake_var("CMAKE_CURRENT_SOURCE_DIR") }}/{{ entrypoint_out_dir }}/codegen.d"
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index 8809591..ceffe98 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -60,2 +60,5 @@ if(WIN32)
+     target_compile_definitions(rexcore PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
++    if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
++        target_include_directories(rexcore PRIVATE "${PROJECT_SOURCE_DIR}/thirdparty/sdl3/include")
++    endif()
+ elseif(UNIX)
+diff --git a/src/core/exception_handler_win.cpp b/src/core/exception_handler_win.cpp
+index 4a9b1ee..45617ba 100644
+--- a/src/core/exception_handler_win.cpp
++++ b/src/core/exception_handler_win.cpp
+@@ -20,2 +20,8 @@
+ 
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++extern "C" __declspec(dllimport) PVOID WINAPI AddVectoredExceptionHandler(
++    ULONG first, PVECTORED_EXCEPTION_HANDLER handler);
++extern "C" __declspec(dllimport) ULONG WINAPI RemoveVectoredExceptionHandler(PVOID handle);
++#endif
++
+ namespace rex::arch {
+@@ -149,3 +155,5 @@ void ExceptionHandler::Uninstall(Handler fn, void* data) {
+     if (vch_handle_) {
++#if WINAPI_FAMILY != WINAPI_FAMILY_APP
+       RemoveVectoredContinueHandler(vch_handle_);
++#endif
+       vch_handle_ = nullptr;
+diff --git a/src/core/fiber_win32.cpp b/src/core/fiber_win32.cpp
+index 5744a90..c3b61a7 100644
+--- a/src/core/fiber_win32.cpp
++++ b/src/core/fiber_win32.cpp
+@@ -24,3 +24,3 @@ Fiber* Fiber::ConvertCurrentThread() {
+   auto* f = new Fiber();
+-  f->handle_ = ::ConvertThreadToFiber(nullptr);
++  f->handle_ = ::ConvertThreadToFiberEx(nullptr, 0);
+   if (!f->handle_) {
+@@ -36,3 +36,4 @@ Fiber* Fiber::Create(size_t stack_size, void (*entry)(void*), void* arg) {
+   auto* f = new Fiber();
+-  f->handle_ = ::CreateFiber(stack_size, reinterpret_cast<LPFIBER_START_ROUTINE>(entry), arg);
++  f->handle_ = ::CreateFiberEx(0, stack_size, 0,
++                               reinterpret_cast<LPFIBER_START_ROUTINE>(entry), arg);
+   if (!f->handle_) {
+diff --git a/src/core/filesystem_win.cpp b/src/core/filesystem_win.cpp
+index c5a2c5d..7f39ae5 100644
+--- a/src/core/filesystem_win.cpp
++++ b/src/core/filesystem_win.cpp
+@@ -14,3 +14,9 @@
+ #include <io.h>
++#include <winapifamily.h>
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++#include <SDL3/SDL_system.h>
++#endif
++#if WINAPI_FAMILY != WINAPI_FAMILY_APP
+ #include <shlobj.h>
++#endif
+ 
+@@ -45,2 +51,16 @@ namespace filesystem {
+ std::filesystem::path GetExecutablePath() {
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++  std::wstring path(512, L'\0');
++  for (;;) {
++    DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
++    if (!length) {
++      return {};
++    }
++    if (length < path.size()) {
++      path.resize(length);
++      return path;
++    }
++    path.resize(path.size() * 2);
++  }
++#else
+   wchar_t* path;
+@@ -48,2 +68,3 @@ std::filesystem::path GetExecutablePath() {
+   return !error ? std::filesystem::path(path) : std::filesystem::path();
++#endif
+ }
+@@ -55,2 +76,8 @@ std::filesystem::path GetExecutableFolder() {
+ std::filesystem::path GetUserFolder() {
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++  if (const char* path = SDL_GetWinRTFSPath(SDL_WINRT_PATH_LOCAL_FOLDER)) {
++    return std::filesystem::u8path(path);
++  }
++  return {};
++#else
+   std::filesystem::path result;
+@@ -62,2 +89,3 @@ std::filesystem::path GetUserFolder() {
+   return result;
++#endif
+ }
+@@ -66,3 +94,3 @@ bool CreateEmptyFile(const std::filesystem::path& path) {
+   auto handle =
+-      CreateFileW(path.c_str(), 0, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++      OpenWinFile(path.c_str(), 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
+   if (handle == INVALID_HANDLE_VALUE) {
+@@ -205,4 +233,4 @@ std::unique_ptr<FileHandle> FileHandle::OpenExisting(const std::filesystem::path
+   DWORD creation_disposition = OPEN_EXISTING;
+-  HANDLE handle = CreateFileW(path.c_str(), open_access, share_mode, nullptr, creation_disposition,
+-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
++  HANDLE handle = OpenWinFile(path.c_str(), open_access, share_mode, creation_disposition,
++                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS);
+   if (handle == INVALID_HANDLE_VALUE) {
+diff --git a/src/core/logging.cpp b/src/core/logging.cpp
+index e8de147..9b8fb1c 100644
+--- a/src/core/logging.cpp
++++ b/src/core/logging.cpp
+@@ -18,2 +18,3 @@
+ #include <optional>
++#include <string>
+ #include <string_view>
+@@ -23,2 +24,3 @@
+ #include <spdlog/sinks/basic_file_sink.h>
++#include <spdlog/sinks/sink.h>
+ #include <spdlog/sinks/stdout_color_sinks.h>
+@@ -33,2 +35,3 @@
+ #if REX_PLATFORM_WIN32
++#include <winapifamily.h>
+ #include <spdlog/sinks/msvc_sink.h>
+@@ -57,2 +60,67 @@ namespace {
+ 
++#if defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_APP
++bool IsPcPath(std::string_view message, size_t offset) {
++  if (offset + 8 >= message.size() ||
++      std::tolower(static_cast<unsigned char>(message[offset])) != 'c' ||
++      message[offset + 1] != ':' ||
++      (message[offset + 2] != '\\' && message[offset + 2] != '/')) {
++    return false;
++  }
++  const char separator = message[offset + 2];
++  constexpr std::string_view users = "users";
++  for (size_t i = 0; i < users.size(); ++i) {
++    if (std::tolower(static_cast<unsigned char>(message[offset + 3 + i])) != users[i]) {
++      return false;
++    }
++  }
++  return message[offset + 8] == separator;
++}
++
++std::string RedactPcPaths(std::string_view message) {
++  std::string clean;
++  clean.reserve(message.size());
++  for (size_t offset = 0; offset < message.size();) {
++    if (!IsPcPath(message, offset)) {
++      clean.push_back(message[offset++]);
++      continue;
++    }
++    size_t end = offset;
++    while (end < message.size() && message[end] != '\r' && message[end] != '\n') ++end;
++    clean += "[path]";
++    offset = end;
++  }
++  return clean;
++}
++
++class PrivateLogSink final : public spdlog::sinks::sink {
++ public:
++  explicit PrivateLogSink(spdlog::sink_ptr sink) : sink_(std::move(sink)) {
++    set_level(sink_->level());
++  }
++
++  void log(const spdlog::details::log_msg& message) override {
++    std::string text = RedactPcPaths({message.payload.data(), message.payload.size()});
++    spdlog::details::log_msg clean = message;
++    clean.payload = text;
++    clean.source = {};
++    sink_->log(clean);
++  }
++
++  void flush() override { sink_->flush(); }
++  void set_pattern(const std::string& pattern) override { sink_->set_pattern(pattern); }
++  void set_formatter(std::unique_ptr<spdlog::formatter> formatter) override {
++    sink_->set_formatter(std::move(formatter));
++  }
++
++ private:
++  spdlog::sink_ptr sink_;
++};
++
++spdlog::sink_ptr PrivateSink(spdlog::sink_ptr sink) {
++  return std::make_shared<PrivateLogSink>(std::move(sink));
++}
++#else
++spdlog::sink_ptr PrivateSink(spdlog::sink_ptr sink) { return sink; }
++#endif
++
+ std::vector<LogCategoryEntry> g_registry;
+@@ -199,3 +267,3 @@ void InitLoggingEarly() {
+   sink->set_pattern("[%l] [%n] %v");
+-  g_early_sink = sink;
++  g_early_sink = PrivateSink(sink);
+ 
+@@ -257,3 +325,3 @@ void InitLogging(const LogConfig& config) {
+     sink->set_pattern(config.console_pattern);
+-    g_console_sink = sink;
++    g_console_sink = PrivateSink(sink);
+   }
+@@ -273,3 +341,3 @@ void InitLogging(const LogConfig& config) {
+     sink->set_pattern(config.file_pattern);
+-    g_file_sink = sink;
++    g_file_sink = PrivateSink(sink);
+   }
+diff --git a/src/core/mapped_memory_win.cpp b/src/core/mapped_memory_win.cpp
+index 6085abc..12562a6 100644
+--- a/src/core/mapped_memory_win.cpp
++++ b/src/core/mapped_memory_win.cpp
+@@ -91,5 +91,5 @@ class Win32MappedMemory : public MappedMemory {
+     } else {
+-      DWORD length_high;
+-      size_t map_length = GetFileSize(file_handle, &length_high);
+-      map_length |= static_cast<uint64_t>(length_high) << 32;
++      LARGE_INTEGER file_size = {};
++      if (!GetFileSizeEx(file_handle, &file_size)) return false;
++      size_t map_length = size_t(file_size.QuadPart);
+       size_ = map_length - aligned_offset;
+@@ -139,4 +139,4 @@ std::unique_ptr<MappedMemory> MappedMemory::Open(const std::filesystem::path& pa
+ 
+-  mm->file_handle = CreateFileW(path.c_str(), file_access, file_share, nullptr, create_mode,
+-                                FILE_ATTRIBUTE_NORMAL, nullptr);
++  mm->file_handle = OpenWinFile(path.c_str(), file_access, file_share, create_mode,
++                                FILE_ATTRIBUTE_NORMAL);
+   if (mm->file_handle == Win32MappedMemory::kFileHandleInvalid) {
+@@ -172,5 +172,5 @@ std::unique_ptr<MappedMemory> MappedMemory::Open(const std::filesystem::path& pa
+   } else {
+-    DWORD length_high;
+-    size_t map_length = GetFileSize(mm->file_handle, &length_high);
+-    map_length |= static_cast<uint64_t>(length_high) << 32;
++    LARGE_INTEGER file_size = {};
++    if (!GetFileSizeEx(mm->file_handle, &file_size)) return nullptr;
++    size_t map_length = size_t(file_size.QuadPart);
+     mm->size_ = map_length - aligned_offset;
+@@ -254,4 +254,4 @@ class Win32ChunkedMappedMemoryWriter : public ChunkedMappedMemoryWriter {
+ 
+-      file_handle_ = CreateFileW(path.c_str(), file_access, file_share, nullptr, create_mode,
+-                                 FILE_ATTRIBUTE_NORMAL, nullptr);
++      file_handle_ = OpenWinFile(path.c_str(), file_access, file_share, create_mode,
++                                 FILE_ATTRIBUTE_NORMAL);
+       if (file_handle_ == Win32MappedMemory::kFileHandleInvalid) {
+diff --git a/src/core/platform_win.h b/src/core/platform_win.h
+index 22d6566..f75f12a 100644
+--- a/src/core/platform_win.h
++++ b/src/core/platform_win.h
+@@ -29,2 +29,3 @@
+ #include <bcrypt.h>
++#if WINAPI_FAMILY != WINAPI_FAMILY_APP
+ #include <dwmapi.h>
+@@ -34,2 +35,3 @@
+ #include <tpcshrd.h>
++#endif
+ #undef DeleteBitmap
+@@ -37 +39,14 @@
+ #undef GetFirstChild
++
++inline HANDLE OpenWinFile(const wchar_t* path, DWORD access, DWORD share,
++                          DWORD creation, DWORD flags) {
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++  CREATEFILE2_EXTENDED_PARAMETERS options = {};
++  options.dwSize = sizeof(options);
++  options.dwFileAttributes = flags & 0xFFFF;
++  options.dwFileFlags = flags & 0xFFFF0000;
++  return CreateFile2(path, access, share, creation, &options);
++#else
++  return CreateFileW(path, access, share, nullptr, creation, flags, nullptr);
++#endif
++}
+diff --git a/src/core/system_win.cpp b/src/core/system_win.cpp
+index bb9e1cb..736b6cf 100644
+--- a/src/core/system_win.cpp
++++ b/src/core/system_win.cpp
+@@ -19,2 +19,6 @@ namespace rex {
+ void ShowSimpleMessageBox(SimpleMessageBoxType type, std::string_view message) {
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++  auto wide = rex::string::to_utf16(message);
++  OutputDebugStringW(reinterpret_cast<const wchar_t*>(wide.c_str()));
++#else
+   UINT flags = MB_OK | MB_TOPMOST | MB_SETFOREGROUND;
+@@ -34,2 +38,3 @@ void ShowSimpleMessageBox(SimpleMessageBoxType type, std::string_view message) {
+   ::MessageBoxW(nullptr, reinterpret_cast<const wchar_t*>(wide.c_str()), title, flags);
++#endif
+ }
+diff --git a/src/core/texture_pack_cache.cpp b/src/core/texture_pack_cache.cpp
+index b983d69..0c2b937 100644
+--- a/src/core/texture_pack_cache.cpp
++++ b/src/core/texture_pack_cache.cpp
+@@ -1,10 +1 @@
+-/**
+- * @file        core/texture_pack_cache.cpp
+- *
+- * @brief       The texture pack's index and fast-loading cache - see
+- *              rex/graphics/texture_pack_cache.h.
+- *
+- *              In rexcore (rexruntime) so the start screen (before the
+- *              renderer exists) and the texture replacement share one copy.
+- */
+ #include <rex/graphics/texture_pack_cache.h>
+@@ -143,4 +134,8 @@ bool ReadWholeFile(const fs::path& path, std::vector<uint8_t>& data) {
+ #ifdef _WIN32
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++  HANDLE file = CreateFile2(path.c_str(), GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, nullptr);
++#else
+   HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
++#endif
+   if (file == INVALID_HANDLE_VALUE) {
+diff --git a/src/core/threading_win.cpp b/src/core/threading_win.cpp
+index 896dfec..ef6cb28 100644
+--- a/src/core/threading_win.cpp
++++ b/src/core/threading_win.cpp
+@@ -15,2 +15,6 @@ static_assert(REX_PLATFORM_WIN32, "This file is Windows-only");
+ 
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++extern "C" __declspec(dllimport) BOOL WINAPI TerminateThread(HANDLE thread, DWORD exit_code);
++#endif
++
+ #include <spdlog/spdlog.h>
+@@ -212,3 +216,10 @@ class Win32Event : public Win32Handle<Event> {
+   void Reset() override { ResetEvent(handle_); }
+-  void Pulse() override { PulseEvent(handle_); }
++  void Pulse() override {
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++    SetEvent(handle_);
++    ResetEvent(handle_);
++#else
++    PulseEvent(handle_);
++#endif
++  }
+ };
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index 238fbe8..3148531 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -507,4 +507,10 @@ void D3D12CommandProcessor::UpdateDrawResolutionScaleFromSettings() {
+   // stays (the scaled resolve memory is recreated anyway).
+-  if (texture_cache_->HasPendingDirectResolves() && BeginSubmission(false)) {
++  if (texture_cache_->HasPendingDirectResolves()) {
++    if (!BeginSubmission(false)) {
++      return;
++    }
+     texture_cache_->WriteOutUnscaledDirectResolves();
++    if (!EndSubmission(false)) {
++      return;
++    }
+   }
+@@ -702,2 +708,12 @@ bool D3D12CommandProcessor::PushTransitionBarrier(ID3D12Resource* resource,
+   }
++  for (const D3D12_RESOURCE_BARRIER& pending : barriers_) {
++    if (pending.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
++        pending.Transition.pResource == resource &&
++        (pending.Transition.Subresource == subresource ||
++         pending.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
++         subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)) {
++      SubmitBarriers();
++      break;
++    }
++  }
+   D3D12_RESOURCE_BARRIER barrier;
+@@ -999,2 +1015,3 @@ uint64_t D3D12CommandProcessor::RequestViewBindfulDescriptors(
+                                               sampler_bindful_heap_current_);
++    current_graphics_root_up_to_date_ = 0;
+   }
+@@ -1183,2 +1200,3 @@ uint64_t D3D12CommandProcessor::RequestSamplerBindfulDescriptors(
+                                               sampler_bindful_heap_current_);
++    current_graphics_root_up_to_date_ = 0;
+   }
+@@ -1406,2 +1424,43 @@ bool D3D12CommandProcessor::SetupContext() {
+ 
++#if defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_APP
++  constexpr uint32_t work_per_slot = DeferredCommandList::kRecentWorkCount;
++  constexpr uint32_t work_slots = 32;
++  D3D12_QUERY_HEAP_DESC work_query_desc = {};
++  work_query_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
++  work_query_desc.Count = work_per_slot * work_slots;
++  D3D12_RESOURCE_DESC work_buffer_desc;
++  ui::d3d12::util::FillBufferResourceDesc(work_buffer_desc,
++                                          uint64_t(work_query_desc.Count) * sizeof(uint64_t),
++                                          D3D12_RESOURCE_FLAG_NONE);
++  D3D12_RESOURCE_DESC work_clear_desc;
++  ui::d3d12::util::FillBufferResourceDesc(work_clear_desc,
++                                          uint64_t(work_per_slot) * sizeof(uint64_t),
++                                          D3D12_RESOURCE_FLAG_NONE);
++  if (FAILED(device->CreateQueryHeap(&work_query_desc, IID_PPV_ARGS(&work_query_heap_))) ||
++      FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesReadback,
++                                             D3D12_HEAP_FLAG_NONE, &work_buffer_desc,
++                                             D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
++                                             IID_PPV_ARGS(&work_readback_))) ||
++      FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesUpload,
++                                             D3D12_HEAP_FLAG_NONE, &work_clear_desc,
++                                             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
++                                             IID_PPV_ARGS(&work_clear_buffer_)))) {
++    work_query_heap_.Reset();
++    work_readback_.Reset();
++    work_clear_buffer_.Reset();
++  } else {
++    void* clear_data = nullptr;
++    D3D12_RANGE no_read = {0, 0};
++    if (SUCCEEDED(work_clear_buffer_->Map(0, &no_read, &clear_data))) {
++      std::memset(clear_data, 0, size_t(work_clear_desc.Width));
++      D3D12_RANGE written = {0, size_t(work_clear_desc.Width)};
++      work_clear_buffer_->Unmap(0, &written);
++    } else {
++      work_query_heap_.Reset();
++      work_readback_.Reset();
++      work_clear_buffer_.Reset();
++    }
++  }
++#endif
++
+   bindless_resources_used_ = REXCVAR_GET(d3d12_bindless) &&
+@@ -2291,2 +2350,5 @@ void D3D12CommandProcessor::ShutdownContext() {
+   deferred_command_list_.Reset();
++  work_query_heap_.Reset();
++  work_readback_.Reset();
++  work_clear_buffer_.Reset();
+   ui::d3d12::util::ReleaseAndNull(command_list_1_);
+@@ -2447,2 +2509,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
+   SCOPE_profile_cpu_f("gpu");
++  static uint32_t memory_sample_count = 0;
++  if (++memory_sample_count == 60) {
++    GetD3D12Provider().LogVideoMemoryInfo();
++    memory_sample_count = 0;
++  }
+   vertex_buffers_in_sync_[0] = 0;
+@@ -2511,4 +2578,12 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
+         fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5);
++    EndSubmission(true);
++    if (!dlss_ || dlss_->EndFrame()) {
++      render_target_cache_->EndSceneFrame();
++    }
++    UpdateDrawResolutionScaleFromSettings();
+     return;
+   }
++  if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++    REXGPU_INFO("SWAP texture ready");
++  }
+   D3D12_RESOURCE_DESC swap_texture_desc = swap_texture_resource->GetDesc();
+@@ -2609,2 +2684,5 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
+ 
++  if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++    REXGPU_INFO("SWAP refresh begin {}x{}", present_width, present_height);
++  }
+   presenter->RefreshGuestOutput(
+@@ -2875,5 +2953,14 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
+         SubmitBarriers();
++        if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++          REXGPU_INFO("SWAP commands ready");
++        }
+         EndSubmission(true);
++        if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++          REXGPU_INFO("SWAP submitted");
++        }
+         return true;
+       });
++  if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++    REXGPU_INFO("SWAP refresh end");
++  }
+ 
+@@ -3369,2 +3456,5 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+   texture_cache_->RequestTextures(used_texture_mask);
++  if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++    REXGPU_INFO("DRAWSETUP textures ready");
++  }
+   SetGpuProfilePass(rex::perf::GpuPass::kOther);
+@@ -3458,2 +3548,20 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+             v[6], v[7]);
++        if (pixel_shader) {
++          const auto& bindings = pixel_shader->GetTextureBindingsAfterTranslation();
++          std::vector<D3D12TextureCache::TextureSRVKey> keys(bindings.size());
++          texture_cache_->WriteActiveTextureSRVKeys(keys.data(), bindings.data(), bindings.size());
++          for (size_t i = 0; i < bindings.size(); ++i) {
++            const auto& key = keys[i].key;
++            REXGPU_INFO(
++                "CENSUS texture ps={:016X} slot={} fetch={} valid={} base={:05X} mip={:05X} "
++                "size={}x{}x{} pitch={} levels={} format={} tiled={} scaled={} signed={}",
++                ps_hash, i, bindings[i].fetch_constant, key.is_valid, key.base_page,
++                key.mip_page, key.GetWidth(), key.GetHeight(), key.GetDepthOrArraySize(),
++                key.pitch, key.mip_max_level + 1, uint32_t(key.format), key.tiled,
++                key.scaled_resolve, bindings[i].is_signed);
++          }
++          if (ps_hash == 0x72365EC3C22F0DE5ull) {
++            GetD3D12Provider().LogVideoMemoryInfo();
++          }
++        }
+       }
+@@ -4350,5 +4458,5 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
+       ID3D12CommandQueue* direct_queue = GetD3D12Provider().GetDirectQueue();
+-      if (SUCCEEDED(direct_queue->Signal(queue_operations_since_submission_fence_, fence_value) &&
+-                    SUCCEEDED(queue_operations_since_submission_fence_->SetEventOnCompletion(
+-                        fence_value, fence_completion_event_)))) {
++      if (SUCCEEDED(direct_queue->Signal(queue_operations_since_submission_fence_, fence_value)) &&
++          SUCCEEDED(queue_operations_since_submission_fence_->SetEventOnCompletion(
++              fence_value, fence_completion_event_))) {
+         PROFILE_CMD_BUFFER_STALL();
+@@ -4373,3 +4481,7 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
+   uint64_t submission_completed_before = submission_completed_;
+-  submission_completed_ = submission_fence_->GetCompletedValue();
++  uint64_t completed_value = submission_fence_->GetCompletedValue();
++  if (completed_value == UINT64_MAX) {
++    return;
++  }
++  submission_completed_ = completed_value;
+   if (submission_completed_ < await_submission) {
+@@ -4387,3 +4499,14 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
+       const int64_t trace_wait_start = REXCVAR_GET(gpu_frame_trace) > 0 ? FrameTraceNowNs() : 0;
+-      WaitForSingleObject(fence_completion_event_, INFINITE);
++      DWORD wait_status = WaitForSingleObject(fence_completion_event_, 1000);
++      if (wait_status == WAIT_TIMEOUT) {
++        uint64_t last_completed = submission_fence_->GetCompletedValue();
++        if (last_completed == UINT64_MAX) {
++          last_completed = submission_completed_;
++        }
++        LogPendingSubmissionWork(last_completed);
++        do {
++          wait_status = WaitForSingleObject(fence_completion_event_, 1000);
++        } while (wait_status == WAIT_TIMEOUT &&
++                 GetD3D12Provider().GetDevice()->GetDeviceRemovedReason() == S_OK);
++      }
+       if (trace_wait_start) {
+@@ -4402,3 +4525,7 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
+       }
+-      submission_completed_ = submission_fence_->GetCompletedValue();
++      completed_value = submission_fence_->GetCompletedValue();
++      if (completed_value == UINT64_MAX) {
++        return;
++      }
++      submission_completed_ = completed_value;
+     }
+@@ -4460,2 +4587,58 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
+ 
++void D3D12CommandProcessor::LogPendingSubmissionWork(uint64_t last_completed) {
++  const uint64_t last_submitted = submission_current_ - 1;
++  REXGPU_ERROR("GPU submissions: completed {} of {}", last_completed, last_submitted);
++  if (last_completed >= last_submitted) {
++    return;
++  }
++  const uint64_t first = std::max(last_completed + 1,
++                                  last_submitted > 7 ? last_submitted - 7 : uint64_t(1));
++  for (uint64_t id = first; id <= last_submitted; ++id) {
++    const SubmissionWork& work = recent_submissions_[id % recent_submissions_.size()];
++    if (work.id != id) {
++      continue;
++    }
++    REXGPU_ERROR("Submission {}: {} draw or compute commands", id, work.count);
++    if (id == first && work_readback_) {
++      const uint32_t work_limit = std::min(work.count, uint32_t(work.recent.size()));
++      const uint32_t first_query = uint32_t(id % recent_submissions_.size()) *
++                                   uint32_t(DeferredCommandList::kRecentWorkCount);
++      const size_t read_start = size_t(first_query) * sizeof(uint64_t);
++      D3D12_RANGE read_range = {read_start, read_start + size_t(work_limit) * sizeof(uint64_t)};
++      void* mapped = nullptr;
++      if (SUCCEEDED(work_readback_->Map(0, &read_range, &mapped))) {
++        const uint64_t* times = static_cast<const uint64_t*>(mapped) + first_query;
++        uint32_t completed_work = 0;
++        while (completed_work < work_limit && times[completed_work] != 0) {
++          ++completed_work;
++        }
++        REXGPU_ERROR("Submission {}: GPU completed {} of {} work commands", id,
++                     completed_work, work_limit);
++        D3D12_RANGE no_write = {0, 0};
++        work_readback_->Unmap(0, &no_write);
++      }
++    }
++    const uint32_t count =
++        std::min(work.count, id == first ? uint32_t(work.recent.size()) : uint32_t(16));
++    for (uint32_t i = 0; i < count; ++i) {
++      const auto& item = work.recent[(work.count - count + i) % work.recent.size()];
++      std::array<wchar_t, 80> name = {};
++      UINT name_bytes = UINT(name.size() * sizeof(wchar_t));
++      std::string shader_name;
++      if (item.pipeline &&
++          SUCCEEDED(item.pipeline->GetPrivateData(WKPDID_D3DDebugObjectNameW, &name_bytes,
++                                                 name.data()))) {
++        for (wchar_t character : name) {
++          if (!character) {
++            break;
++          }
++          shader_name.push_back(char(character));
++        }
++      }
++      REXGPU_ERROR("  work {}: {} {} {} pipeline 0x{:X} {}", item.kind, item.x,
++                   item.y, item.z, reinterpret_cast<uintptr_t>(item.pipeline), shader_name);
++    }
++  }
++}
++
+ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HRESULT reason) {
+@@ -4481,5 +4664,12 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
+                reason_str);
++  uint64_t last_completed = submission_fence_ ? submission_fence_->GetCompletedValue() : 0;
++  if (last_completed == UINT64_MAX) {
++    last_completed = submission_completed_;
++  }
++  LogPendingSubmissionWork(last_completed);
+ 
+   Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData> dred;
+-  if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dred)))) {
++  const HRESULT dred_result = device->QueryInterface(IID_PPV_ARGS(&dred));
++  if (FAILED(dred_result)) {
++    REXGPU_ERROR("DRED interface unavailable: 0x{:08X}", static_cast<unsigned>(dred_result));
+     return;
+@@ -4488,12 +4678,15 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
+   D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs = {};
+-  if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs))) {
++  const HRESULT breadcrumbs_result = dred->GetAutoBreadcrumbsOutput(&breadcrumbs);
++  if (SUCCEEDED(breadcrumbs_result)) {
+     for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode; node;
+          node = node->pNext) {
+-      if (!node->pLastBreadcrumbValue || !node->pCommandHistory ||
+-          *node->pLastBreadcrumbValue == 0) {
++      const uint32_t last = node->pLastBreadcrumbValue
++                                ? std::min(*node->pLastBreadcrumbValue, node->BreadcrumbCount)
++                                : 0;
++      REXGPU_ERROR("DRED command list {}: completed {} of {} ops",
++                   node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "unnamed", last,
++                   node->BreadcrumbCount);
++      if (!node->pCommandHistory) {
+         continue;
+       }
+-      REXGPU_ERROR("DRED breadcrumb: completed {} of {} ops", *node->pLastBreadcrumbValue,
+-                   node->BreadcrumbCount);
+-      uint32_t last = std::min(*node->pLastBreadcrumbValue, node->BreadcrumbCount);
+       uint32_t start = last > 3 ? last - 3 : 0;
+@@ -4505,2 +4698,5 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
+     }
++  } else {
++    REXGPU_ERROR("DRED command history unavailable: 0x{:08X}",
++                 static_cast<unsigned>(breadcrumbs_result));
+   }
+@@ -4674,2 +4870,5 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+   if (is_closing_frame) {
++    if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++      REXGPU_INFO("SUBMIT frame end begin");
++    }
+     texture_cache_->EndFrame();
+@@ -4677,2 +4876,5 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+     primitive_processor_->EndFrame();
++    if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++      REXGPU_INFO("SUBMIT frame end ready");
++    }
+   }
+@@ -4688,3 +4890,9 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+ 
++    if (REXCVAR_GET(gpu_debug_log_draws) > 0 && is_swap) {
++      REXGPU_INFO("SUBMIT pipelines begin");
++    }
+     pipeline_cache_->EndSubmission();
++    if (REXCVAR_GET(gpu_debug_log_draws) > 0 && is_swap) {
++      REXGPU_INFO("SUBMIT pipelines ready");
++    }
+ 
+@@ -4710,6 +4918,34 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+     command_list_->Reset(command_allocator, nullptr);
+-    deferred_command_list_.Execute(command_list_, command_list_1_);
+-    command_list_->Close();
++    const uint32_t work_query_first =
++        uint32_t(submission_current_ % recent_submissions_.size()) *
++        uint32_t(DeferredCommandList::kRecentWorkCount);
++    if (work_query_heap_ && work_readback_ && work_clear_buffer_) {
++      command_list_->CopyBufferRegion(
++          work_readback_.Get(), uint64_t(work_query_first) * sizeof(uint64_t),
++          work_clear_buffer_.Get(), 0,
++          uint64_t(DeferredCommandList::kRecentWorkCount) * sizeof(uint64_t));
++    }
++    if (REXCVAR_GET(gpu_debug_log_draws) > 0 && is_swap) {
++      REXGPU_INFO("SUBMIT commands begin");
++    }
++    deferred_command_list_.Execute(command_list_, command_list_1_, work_query_heap_.Get(),
++                                   work_readback_.Get(), work_query_first);
++    if (REXCVAR_GET(gpu_debug_log_draws) > 0 && is_swap) {
++      REXGPU_INFO("SUBMIT commands ready");
++    }
++    SubmissionWork& work = recent_submissions_[submission_current_ % recent_submissions_.size()];
++    work.id = submission_current_;
++    work.count = deferred_command_list_.work_count();
++    work.recent = deferred_command_list_.recent_work();
++    const HRESULT close_result = command_list_->Close();
++    if (FAILED(close_result)) {
++      REXGPU_ERROR("Failed to close graphics command list: 0x{:08X}",
++                   static_cast<unsigned>(close_result));
++      return false;
++    }
+     ID3D12CommandList* execute_command_lists[] = {command_list_};
+     direct_queue->ExecuteCommandLists(1, execute_command_lists);
++    if (REXCVAR_GET(gpu_debug_log_draws) > 0 && is_swap) {
++      REXGPU_INFO("SUBMIT queue accepted");
++    }
+     command_allocator_writable_first_->last_usage_submission = submission_current_;
+@@ -4728,2 +4964,5 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+     direct_queue->Signal(submission_fence_, submission_current_++);
++    if (REXCVAR_GET(gpu_debug_log_draws) > 0 && is_swap) {
++      REXGPU_INFO("SUBMIT fence queued");
++    }
+ 
+@@ -5748,3 +5987,3 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
+                                                     sampler_bindless_heap_current_);
+-          current_graphics_root_up_to_date_ &= ~(1u << kRootParameter_Bindless_SamplerHeap);
++          current_graphics_root_up_to_date_ = 0;
+         }
+diff --git a/src/graphics/d3d12/deferred_command_list.cpp b/src/graphics/d3d12/deferred_command_list.cpp
+index 1b2b39b..12e4e92 100644
+--- a/src/graphics/d3d12/deferred_command_list.cpp
++++ b/src/graphics/d3d12/deferred_command_list.cpp
+@@ -28,2 +28,3 @@ void DeferredCommandList::Reset() {
+   command_stream_.clear();
++  work_count_ = 0;
+   external_callbacks_.clear();
+@@ -72,3 +73,5 @@ void DeferredCommandList::WriteProfileTimestamp() {
+ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
+-                                  ID3D12GraphicsCommandList1* command_list_1) {
++                                  ID3D12GraphicsCommandList1* command_list_1,
++                                  ID3D12QueryHeap* work_query_heap,
++                                  ID3D12Resource* work_readback, uint32_t work_query_first) {
+ #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
+@@ -79,2 +82,11 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
+   ID3D12PipelineState* current_pipeline_state = nullptr;
++  const auto record_work_completion = [&]() {
++    if (!work_query_heap || !work_readback || work_count_ > kRecentWorkCount) {
++      return;
++    }
++    const uint32_t query = work_query_first + work_count_ - 1;
++    command_list->EndQuery(work_query_heap, D3D12_QUERY_TYPE_TIMESTAMP, query);
++    command_list->ResolveQueryData(work_query_heap, D3D12_QUERY_TYPE_TIMESTAMP, query, 1,
++                                   work_readback, uint64_t(query) * sizeof(uint64_t));
++  };
+   while (stream_remaining != 0) {
+@@ -124,4 +136,8 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
+           auto& args = *reinterpret_cast<const D3DDispatchArguments*>(stream);
++          recent_work_[work_count_++ % kRecentWorkCount] =
++              {1, args.thread_group_count_x, args.thread_group_count_y,
++               args.thread_group_count_z, current_pipeline_state};
+           command_list->Dispatch(args.thread_group_count_x, args.thread_group_count_y,
+                                  args.thread_group_count_z);
++          record_work_completion();
+         }
+@@ -131,2 +147,5 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
+           auto& args = *reinterpret_cast<const D3DDrawIndexedInstancedArguments*>(stream);
++          recent_work_[work_count_++ % kRecentWorkCount] =
++              {2, args.index_count_per_instance, args.instance_count,
++               args.start_index_location, current_pipeline_state};
+           command_list->DrawIndexedInstanced(args.index_count_per_instance, args.instance_count,
+@@ -134,2 +153,3 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
+                                              args.start_instance_location);
++          record_work_completion();
+         }
+@@ -139,4 +159,8 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
+           auto& args = *reinterpret_cast<const D3DDrawInstancedArguments*>(stream);
++          recent_work_[work_count_++ % kRecentWorkCount] =
++              {3, args.vertex_count_per_instance, args.instance_count,
++               args.start_vertex_location, current_pipeline_state};
+           command_list->DrawInstanced(args.vertex_count_per_instance, args.instance_count,
+                                       args.start_vertex_location, args.start_instance_location);
++          record_work_completion();
+         }
+diff --git a/src/graphics/d3d12/shared_memory.cpp b/src/graphics/d3d12/shared_memory.cpp
+index 0be0879..6481e5e 100644
+--- a/src/graphics/d3d12/shared_memory.cpp
++++ b/src/graphics/d3d12/shared_memory.cpp
+@@ -22,5 +22,14 @@
+ #include <rex/perf/frame_rate.h>
++#include <rex/platform.h>
+ #include <rex/ui/d3d12/d3d12_util.h>
+-
+-REXCVAR_DEFINE_BOOL(d3d12_tiled_shared_memory, true, "GPU/D3D12",
++#if REX_PLATFORM_WIN32
++#include <windows.h>
++#endif
++
++#if defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_APP
++constexpr bool kTiledSharedMemoryEnabled = false;
++#else
++constexpr bool kTiledSharedMemoryEnabled = true;
++#endif
++REXCVAR_DEFINE_BOOL(d3d12_tiled_shared_memory, kTiledSharedMemoryEnabled, "GPU/D3D12",
+                     "Use tiled shared memory on D3D12")
+@@ -51,3 +60,3 @@ bool D3D12SharedMemory::Initialize() {
+   buffer_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
+-  if (REXCVAR_GET(d3d12_tiled_shared_memory) &&
++  if (kTiledSharedMemoryEnabled && REXCVAR_GET(d3d12_tiled_shared_memory) &&
+       provider.GetTiledResourcesTier() != D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED &&
+@@ -77,3 +86,3 @@ bool D3D12SharedMemory::Initialize() {
+     if (FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesDefault,
+-                                               provider.GetHeapFlagCreateNotZeroed(), &buffer_desc,
++                                               D3D12_HEAP_FLAG_NONE, &buffer_desc,
+                                                buffer_state_, nullptr, IID_PPV_ARGS(&buffer_)))) {
+@@ -85,2 +94,3 @@ bool D3D12SharedMemory::Initialize() {
+   buffer_gpu_address_ = buffer_->GetGPUVirtualAddress();
++  provider.LogVideoMemoryInfo();
+   buffer_uav_writes_commit_needed_ = false;
+diff --git a/src/graphics/d3d12/texture_cache.cpp b/src/graphics/d3d12/texture_cache.cpp
+index 29fd178..afb2561 100644
+--- a/src/graphics/d3d12/texture_cache.cpp
++++ b/src/graphics/d3d12/texture_cache.cpp
+@@ -51,3 +51,9 @@ REXCVAR_DEFINE_BOOL(gpu_texture_load_to_texture, true, "GPU",
+ 
+-REXCVAR_DEFINE_BOOL(gpu_direct_resolve, true, "GPU",
++#if defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_APP
++constexpr bool kDirectResolveEnabled = false;
++#else
++constexpr bool kDirectResolveEnabled = true;
++#endif
++
++REXCVAR_DEFINE_BOOL(gpu_direct_resolve, kDirectResolveEnabled, "GPU",
+                     "Resolves of RGBA8 render targets the game reads back as textures: copy the "
+@@ -932,2 +938,5 @@ void D3D12TextureCache::RequestTextures(uint32_t used_texture_mask) {
+   TextureCache::RequestTextures(used_texture_mask);
++  if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++    REXGPU_INFO("TEXREADY {:08X}", used_texture_mask);
++  }
+ 
+@@ -1386,6 +1395,9 @@ bool D3D12TextureCache::EnsureScaledResolveMemoryCommitted(uint32_t start_unscal
+   uint64_t length_scaled_alignment_bits = (UINT64_C(1) << length_scaled_alignment_log2) - 1;
+-  uint64_t last_scaled =
+-      (uint64_t(start_unscaled + (length_unscaled - 1)) * draw_resolution_scale_area +
+-       length_scaled_alignment_bits) &
++  uint64_t length_scaled =
++      (uint64_t(length_unscaled) * draw_resolution_scale_area + length_scaled_alignment_bits) &
+       ~length_scaled_alignment_bits;
++  uint64_t last_scaled = first_scaled + length_scaled - 1;
++  if (last_scaled >= uint64_t(SharedMemory::kBufferSize) * draw_resolution_scale_area) {
++    return false;
++  }
+ 
+@@ -1393,2 +1405,29 @@ bool D3D12TextureCache::EnsureScaledResolveMemoryCommitted(uint32_t start_unscal
+   ID3D12Device* device = provider.GetDevice();
++#if defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_APP
++  if (provider.GetTiledResourcesTier() == D3D12_TILED_RESOURCES_TIER_1 &&
++      draw_resolution_scale_area == 4) {
++    if (!scaled_resolve_2gb_buffers_[0]) {
++      D3D12_RESOURCE_DESC buffer_desc;
++      ui::d3d12::util::FillBufferResourceDesc(
++          buffer_desc, uint64_t(SharedMemory::kBufferSize) * draw_resolution_scale_area,
++          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
++      Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
++      HRESULT create_result = device->CreateCommittedResource(
++          &ui::d3d12::util::kHeapPropertiesDefault, D3D12_HEAP_FLAG_NONE, &buffer_desc,
++          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&buffer));
++      if (FAILED(create_result)) {
++        REXGPU_ERROR("D3D12TextureCache: Failed to allocate scaled render memory: 0x{:08X}",
++                     uint32_t(create_result));
++        return false;
++      }
++      scaled_resolve_2gb_buffers_[0] = std::make_unique<ScaledResolveVirtualBuffer>(
++          buffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++      COUNT_profile_set("gpu/texture_cache/scaled_resolve_buffer_used_mb",
++                        uint32_t(buffer_desc.Width >> 20));
++      REXGPU_INFO("Allocated committed scaled render memory: {} MB",
++                  buffer_desc.Width >> 20);
++    }
++    return true;
++  }
++#endif
+ 
+@@ -1443,3 +1482,3 @@ bool D3D12TextureCache::EnsureScaledResolveMemoryCommitted(uint32_t start_unscal
+     heap_desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+-    heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | provider.GetHeapFlagCreateNotZeroed();
++    heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+     Microsoft::WRL::ComPtr<ID3D12Heap> scaled_resolve_heap;
+@@ -1502,2 +1541,5 @@ bool D3D12TextureCache::MakeScaledResolveRangeCurrent(uint32_t start_unscaled,
+   uint64_t last_scaled = start_scaled + (length_scaled - 1);
++  if (last_scaled >= uint64_t(SharedMemory::kBufferSize) * draw_resolution_scale_area) {
++    return false;
++  }
+ 
+@@ -2461,2 +2503,6 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+   bool texture_resolution_scaled = texture_key.scaled_resolve && IsDrawResolutionScaled();
++  if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++    REXGPU_INFO("TEXWORK {:08X} scaled {} base {} mips {}", texture_key.base_page << 12,
++                texture_resolution_scaled, load_base, load_mips);
++  }
+   ID3D12PipelineState* pipeline = texture_resolution_scaled
+@@ -2588,2 +2634,5 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+   }
++  if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++    REXGPU_INFO("TEXWORK scratch {} KB", copy_buffer_size >> 10);
++  }
+ 
+@@ -2611,2 +2660,5 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+   }
++  if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++    REXGPU_INFO("TEXWORK descriptors {}", descriptor_count);
++  }
+   uint32_t descriptor_write_index = 0;
+@@ -2671,3 +2723,11 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+           is_base ? d3d12_texture.GetGuestBaseSize() : d3d12_texture.GetGuestMipsSize();
+-      if (!MakeScaledResolveRangeCurrent(guest_address, guest_size_unscaled,
++      if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++        REXGPU_INFO("TEXWORK source {:08X}+{} KB", guest_address,
++                    guest_size_unscaled >> 10);
++      }
++      if ((command_processor_.GetD3D12Provider().GetTiledResourcesTier() ==
++               D3D12_TILED_RESOURCES_TIER_1 &&
++           !EnsureScaledResolveMemoryCommitted(guest_address, guest_size_unscaled,
++                                              load_shader_info.source_bpe_log2)) ||
++          !MakeScaledResolveRangeCurrent(guest_address, guest_size_unscaled,
+                                          load_shader_info.source_bpe_log2)) {
+@@ -2683,2 +2743,5 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+       command_list.D3DSetComputeRootDescriptorTable(1, descriptor_scaled_source.second);
++      if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++        REXGPU_INFO("TEXWORK source ready");
++      }
+       if (!is_base) {
+@@ -2825,2 +2888,5 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+   command_processor_.ReleaseScratchGPUBuffer(copy_buffer, copy_buffer_state);
++  if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++    REXGPU_INFO("TEXWORK copy ready");
++  }
+ 
+@@ -2841,2 +2907,6 @@ void D3D12TextureCache::UpdateTextureBindingsImpl(uint32_t fetch_constant_mask)
+     if (IsSignedVersionSeparateForFormat(binding->key)) {
++      if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++        REXGPU_INFO("TEXBIND slot {} base {:08X}", binding_index,
++                    binding->key.base_page << 12);
++      }
+       if (binding->texture && texture_util::IsAnySignNotSigned(binding->swizzled_signs)) {
+@@ -2852,2 +2922,6 @@ void D3D12TextureCache::UpdateTextureBindingsImpl(uint32_t fetch_constant_mask)
+     } else {
++      if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++        REXGPU_INFO("TEXBIND slot {} base {:08X}", binding_index,
++                    binding->key.base_page << 12);
++      }
+       D3D12Texture* texture = static_cast<D3D12Texture*>(binding->texture);
+diff --git a/src/graphics/pipeline/shader/dxbc_translator.cpp b/src/graphics/pipeline/shader/dxbc_translator.cpp
+index 559a260..55f94be 100644
+--- a/src/graphics/pipeline/shader/dxbc_translator.cpp
++++ b/src/graphics/pipeline/shader/dxbc_translator.cpp
+@@ -144,2 +144,3 @@ void DxbcShaderTranslator::Reset() {
+   system_temp_count_max_ = 0;
++  system_temp_kill_pixel_ = UINT32_MAX;
+ 
+@@ -866,2 +867,6 @@ void DxbcShaderTranslator::StartTranslation() {
+     }
++    if (current_shader().kills_pixels() && !current_shader().memexport_eM_written() &&
++        !edram_rov_used_) {
++      system_temp_kill_pixel_ = PushSystemTemp(0b0001);
++    }
+   }
+@@ -1137,2 +1142,6 @@ void DxbcShaderTranslator::CompleteShaderCode() {
+ 
++  if (system_temp_kill_pixel_ != UINT32_MAX) {
++    a_.OpDiscard(true, dxbc::Src::R(system_temp_kill_pixel_, dxbc::Src::kXXXX));
++  }
++
+   // Write stage-specific epilogue.
+@@ -1153,2 +1162,5 @@ void DxbcShaderTranslator::CompleteShaderCode() {
+   } else if (is_pixel_shader()) {
++    if (system_temp_kill_pixel_ != UINT32_MAX) {
++      PopSystemTemp();
++    }
+     // Release system_temps_color_.
+@@ -1385,2 +1397,22 @@ dxbc::Src DxbcShaderTranslator::LoadOperand(const InstructionOperand& operand,
+ 
++  if (operand.storage_source == InstructionStorageSource::kConstantFloat &&
++      operand.storage_addressing_mode != InstructionStorageAddressingMode::kAbsolute) {
++    const uint32_t count = current_shader().constant_register_map().float_count;
++    if (count) {
++      uint32_t address_temp = PushSystemTemp();
++      temp_pushed_out = true;
++      dxbc::Dest address_dest = dxbc::Dest::R(address_temp, 0b0001);
++      dxbc::Src address_src =
++          operand.storage_addressing_mode == InstructionStorageAddressingMode::kLoopRelative
++              ? dxbc::Src::R(system_temp_aL_, dxbc::Src::kXXXX)
++              : dxbc::Src::R(system_temp_ps_pc_p0_a0_, dxbc::Src::kWWWW);
++      a_.OpIAdd(address_dest, address_src, dxbc::Src::LI(operand.storage_index));
++      a_.OpIMax(address_dest, dxbc::Src::R(address_temp, dxbc::Src::kXXXX),
++                dxbc::Src::LI(0));
++      a_.OpIMin(address_dest, dxbc::Src::R(address_temp, dxbc::Src::kXXXX),
++                dxbc::Src::LI(count - 1));
++      index = dxbc::Index(address_temp, 0);
++    }
++  }
++
+   dxbc::Src src(dxbc::Src::LF(0.0f));
+diff --git a/src/graphics/pipeline/shader/dxbc_translator_alu.cpp b/src/graphics/pipeline/shader/dxbc_translator_alu.cpp
+index 66834e5..235c723 100644
+--- a/src/graphics/pipeline/shader/dxbc_translator_alu.cpp
++++ b/src/graphics/pipeline/shader/dxbc_translator_alu.cpp
+@@ -23,2 +23,8 @@ void DxbcShaderTranslator::KillPixel(bool condition, const dxbc::Src& condition_
+                                      uint8_t memexport_eM_potentially_written_before) {
++  if (system_temp_kill_pixel_ != UINT32_MAX) {
++    a_.OpIf(condition, condition_src);
++    a_.OpMov(dxbc::Dest::R(system_temp_kill_pixel_, 0b0001), dxbc::Src::LU(UINT32_MAX));
++    a_.OpEndIf();
++    return;
++  }
+   a_.OpIf(condition, condition_src);
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+index d221db2..04e509a 100644
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -1304,2 +1304,5 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
+     for (const PendingTextureLoad& pending_load : pending_texture_loads) {
++      if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++        REXGPU_INFO("TEXBEGIN {:08X}", pending_load.texture->key().base_page << 12);
++      }
+       CommitPreparedTextureLoad(pending_load);
+@@ -1314,3 +1317,9 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
+   if (bindings_changed) {
++    if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++      REXGPU_INFO("TEXBIND begin {:08X}", bindings_changed);
++    }
+     UpdateTextureBindingsImpl(bindings_changed);
++    if (REXCVAR_GET(gpu_debug_log_draws) > 0) {
++      REXGPU_INFO("TEXBIND end");
++    }
+   }
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_ob.cpp b/src/kernel/xboxkrnl/xboxkrnl_ob.cpp
+index 5709e6d..0b94c3f 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_ob.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_ob.cpp
+@@ -179,3 +179,3 @@ u32 ObCreateSymbolicLink_entry(ppc_ptr_t<X_ANSI_STRING> path_ptr,
+ 
+-  if (rex::string::utf8_starts_with(path, u8"\\??\\")) {
++  if (rex::string::utf8_starts_with(path, "\\??\\")) {
+     path = path.substr(4);  // Strip the full qualifier
+diff --git a/src/ui/d3d12/d3d12_presenter.cpp b/src/ui/d3d12/d3d12_presenter.cpp
+index c3601c9..ccb26ab 100644
+--- a/src/ui/d3d12/d3d12_presenter.cpp
++++ b/src/ui/d3d12/d3d12_presenter.cpp
+@@ -212,2 +212,5 @@ Surface::TypeFlags D3D12Presenter::GetSupportedSurfaceTypes() const {
+   types |= Surface::kTypeFlag_Win32Hwnd;
++#endif
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++  types |= Surface::kTypeFlag_WinRTCoreWindow;
+ #endif
+@@ -441,2 +444,12 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
+     switch (surface_type) {
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++      case Surface::kTypeIndex_WinRTCoreWindow: {
++        IUnknown* window = static_cast<const WinRTCoreWindowSurface&>(new_surface).window();
++        if (FAILED(dxgi_factory->CreateSwapChainForCoreWindow(
++                direct_queue, window, &swap_chain_desc, nullptr, &swap_chain_1))) {
++          REXLOG_ERROR("D3D12Presenter: Failed to create a swap chain for the CoreWindow");
++          return SurfacePaintConnectResult::kFailure;
++        }
++      } break;
++#endif
+ #if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP | WINAPI_PARTITION_GAMES)
+@@ -522,4 +535,2 @@ bool D3D12Presenter::RefreshGuestOutputImpl(
+         guest_output_resource_current_desc.Height != frontbuffer_height) {
+-      // Main target painting has its own reference to the textures for reading
+-      // in its own submission tracker timeline, safe to release here.
+       guest_output_resource_refresher_submission_tracker_.AwaitSubmissionCompletion(
+diff --git a/src/ui/d3d12/d3d12_provider.cpp b/src/ui/d3d12/d3d12_provider.cpp
+index 6550d95..25105cd 100644
+--- a/src/ui/d3d12/d3d12_provider.cpp
++++ b/src/ui/d3d12/d3d12_provider.cpp
+@@ -22,3 +22,8 @@
+ 
+-REXCVAR_DEFINE_BOOL(d3d12_debug, false, "UI/D3D12", "Enable Direct3D 12 and DXGI debug layer")
++REXCVAR_DEFINE_BOOL(d3d12_debug, WINAPI_FAMILY == WINAPI_FAMILY_APP, "UI/D3D12",
++                    "Enable Direct3D 12 and DXGI debug layer")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++
++REXCVAR_DEFINE_BOOL(d3d12_gpu_validation, false, "UI/D3D12",
++                    "Enable Direct3D 12 GPU validation")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+@@ -76,2 +81,5 @@ D3D12Provider::~D3D12Provider() {
+   }
++  if (adapter_ != nullptr) {
++    adapter_->Release();
++  }
+   if (dxgi_factory_ != nullptr) {
+@@ -104,2 +112,13 @@ D3D12Provider::~D3D12Provider() {
+ 
++void D3D12Provider::LogVideoMemoryInfo() const {
++  if (!adapter_) {
++    return;
++  }
++  DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
++  if (SUCCEEDED(adapter_->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
++    REXGPU_INFO("Video memory: {} MB used, {} MB budget", info.CurrentUsage >> 20,
++                info.Budget >> 20);
++  }
++}
++
+ bool D3D12Provider::EnableIncreaseBasePriorityPrivilege() {
+@@ -224,2 +243,11 @@ bool D3D12Provider::Initialize() {
+       debug_interface->EnableDebugLayer();
++      if (REXCVAR_GET(d3d12_gpu_validation)) {
++        Microsoft::WRL::ComPtr<ID3D12Debug1> gpu_validation;
++        if (SUCCEEDED(debug_interface->QueryInterface(IID_PPV_ARGS(&gpu_validation)))) {
++          gpu_validation->SetEnableGPUBasedValidation(TRUE);
++          REXLOG_INFO("D3D12 GPU validation enabled");
++        } else {
++          REXLOG_WARN("D3D12 GPU validation unavailable");
++        }
++      }
+       debug_interface->Release();
+@@ -230,14 +258,11 @@ bool D3D12Provider::Initialize() {
+ 
+-    // Enable DRED (Device Removed Extended Data) for diagnosing GPU crashes.
+-    {
+-      Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred_settings;
+-      if (SUCCEEDED(pfn_d3d12_get_debug_interface_(IID_PPV_ARGS(&dred_settings)))) {
+-        dred_settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+-        dred_settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+-        REXLOG_INFO("DRED (Device Removed Extended Data) enabled");
+-      } else {
+-        REXLOG_WARN(
+-            "Failed to enable DRED - device removal diagnostics will be "
+-            "limited");
+-      }
++  }
++  if (debug || WINAPI_FAMILY == WINAPI_FAMILY_APP) {
++    Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred_settings;
++    if (SUCCEEDED(pfn_d3d12_get_debug_interface_(IID_PPV_ARGS(&dred_settings)))) {
++      dred_settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
++      dred_settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
++      REXLOG_INFO("DRED enabled");
++    } else {
++      REXLOG_WARN("DRED unavailable");
+     }
+@@ -358,2 +383,4 @@ bool D3D12Provider::Initialize() {
+   }
++  adapter->QueryInterface(IID_PPV_ARGS(&adapter_));
++  LogVideoMemoryInfo();
+   adapter->Release();
+diff --git a/src/ui/d3d12/d3d12_util.cpp b/src/ui/d3d12/d3d12_util.cpp
+index 28b44a4..2975026 100644
+--- a/src/ui/d3d12/d3d12_util.cpp
++++ b/src/ui/d3d12/d3d12_util.cpp
+@@ -15,2 +15,5 @@
+ 
++#include <cstring>
++#include <cwchar>
++
+ namespace rex::ui::d3d12 {
+@@ -54,2 +57,9 @@ ID3D12PipelineState* CreateComputePipeline(ID3D12Device* device, const void* sha
+   device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline));
++  if (pipeline && shader_size >= 12) {
++    uint64_t checksum;
++    std::memcpy(&checksum, static_cast<const uint8_t*>(shader) + 4, sizeof(checksum));
++    wchar_t name[32];
++    swprintf_s(name, L"CS %016llX", static_cast<unsigned long long>(checksum));
++    pipeline->SetName(name);
++  }
+   return pipeline;
+diff --git a/src/ui/overlay/debug_overlay.cpp b/src/ui/overlay/debug_overlay.cpp
+index 261025e..f5eda59 100644
+--- a/src/ui/overlay/debug_overlay.cpp
++++ b/src/ui/overlay/debug_overlay.cpp
+@@ -394,3 +394,3 @@ void DebugOverlayDialog::OnDraw(ImGuiIO& io) {
+ 
+-  // Build stamp watermark -- centered near bottom of screen
++#if !defined(WINAPI_FAMILY) || WINAPI_FAMILY != WINAPI_FAMILY_APP
+   auto text_size = ImGui::CalcTextSize(REXGLUE_BUILD_STAMP);
+@@ -410,2 +410,3 @@ void DebugOverlayDialog::OnDraw(ImGuiIO& io) {
+   ImGui::PopStyleColor();
++#endif
+ }
+diff --git a/src/ui/overlay/quick_menu.cpp b/src/ui/overlay/quick_menu.cpp
+index 8770668..2ef2459 100644
+--- a/src/ui/overlay/quick_menu.cpp
++++ b/src/ui/overlay/quick_menu.cpp
+@@ -1001,2 +1001,14 @@ void QuickMenuDialog::OnDraw(ImGuiIO& io) {
+   }
++  if (config_.visible_rows) {
++    max_rows = std::min(max_rows, config_.visible_rows);
++  }
++  const size_t selected_row =
++      rows.empty() ? 0 : size_t(std::find(rows.begin(), rows.end(), selected_item_) - rows.begin());
++  const size_t last_first_row = rows.size() > max_rows ? rows.size() - max_rows : 0;
++  first_visible_row_ = std::min(first_visible_row_, last_first_row);
++  if (selected_row < first_visible_row_) {
++    first_visible_row_ = selected_row;
++  } else if (selected_row >= first_visible_row_ + max_rows) {
++    first_visible_row_ = selected_row + 1 - max_rows;
++  }
+   const float kTitleHeight = 60.0f, kTabsHeight = 54.0f, kRowHeight = 58.0f, kHelpHeight = 132.0f,
+@@ -1231,6 +1243,8 @@ void QuickMenuDialog::OnDraw(ImGuiIO& io) {
+   const float value_size = 27.0f * u;
+-  for (size_t row = 0; row < rows.size(); ++row) {
++  for (size_t row = first_visible_row_;
++       row < rows.size() && row < first_visible_row_ + max_rows; ++row) {
+     const size_t item_index = rows[row];
+     const QuickMenuItem& item = section.items[item_index];
+-    const ImVec2 row_min(panel_min.x + padding * 0.45f, y + float(row) * row_height);
++    const ImVec2 row_min(panel_min.x + padding * 0.45f,
++                         y + float(row - first_visible_row_) * row_height);
+     const ImVec2 row_max(panel_max.x - padding * 0.45f, row_min.y + row_height - 6.0f * u);
+@@ -1392,2 +1406,17 @@ void QuickMenuDialog::OnDraw(ImGuiIO& io) {
+   }
++  if (rows.size() > max_rows) {
++    const float x = panel_max.x - 13.0f * u;
++    const ImU32 arrow = color(theme.label);
++    if (first_visible_row_ > 0) {
++      const float top = y + 8.0f * u;
++      draw_list->AddTriangleFilled(ImVec2(x, top), ImVec2(x - 6.0f * u, top + 9.0f * u),
++                                   ImVec2(x + 6.0f * u, top + 9.0f * u), arrow);
++    }
++    if (first_visible_row_ + max_rows < rows.size()) {
++      const float bottom = y + float(max_rows) * row_height - 8.0f * u;
++      draw_list->AddTriangleFilled(ImVec2(x, bottom),
++                                   ImVec2(x - 6.0f * u, bottom - 9.0f * u),
++                                   ImVec2(x + 6.0f * u, bottom - 9.0f * u), arrow);
++    }
++  }
+   y += float(max_rows) * row_height + 16.0f * u;
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+index bb4fd51..198391c 100644
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -1425,3 +1425,3 @@ void Presenter::UpdateSurfaceMonitorFromUIThread(bool old_monitor_potentially_di
+   // of `window_`.
+-#if REX_PLATFORM_WIN32
++#if REX_PLATFORM_WIN32 && WINAPI_FAMILY != WINAPI_FAMILY_APP
+   HMONITOR surface_new_win32_monitor = nullptr;
+@@ -1482,3 +1482,3 @@ bool Presenter::InSurfaceOnMonitorFromUIThread() const {
+   }
+-#if REX_PLATFORM_WIN32
++#if REX_PLATFORM_WIN32 && WINAPI_FAMILY != WINAPI_FAMILY_APP
+   return surface_win32_monitor_ != nullptr;
+@@ -1709,2 +1709,3 @@ void Presenter::DXGIUITickThread() {
+         DXGI_OUTPUT_DESC output_desc;
++#if WINAPI_FAMILY != WINAPI_FAMILY_APP
+         MONITORINFOEXW monitor_info = {};
+@@ -1719,2 +1720,5 @@ void Presenter::DXGIUITickThread() {
+         }
++#else
++        host_vblank_nominal_hz_ = 60.0;
++#endif
+       }
+diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
+index 077827e..e4c3985 100644
+--- a/src/ui/rex_app.cpp
++++ b/src/ui/rex_app.cpp
+@@ -756,3 +756,7 @@ bool ReXApp::SetupEnvironment() {
+   log_config.app_name = std::string(GetName());
++#if REX_PLATFORM_WIN32 && WINAPI_FAMILY == WINAPI_FAMILY_APP
++  log_config.log_dir = user_dir / "logs";
++#else
+   log_config.log_dir = exe_dir / "logs";
++#endif
+   OnConfigureLogging(log_config);
+diff --git a/src/ui/surface_win.cpp b/src/ui/surface_win.cpp
+index 8cd18a1..c7e9fcc 100644
+--- a/src/ui/surface_win.cpp
++++ b/src/ui/surface_win.cpp
+@@ -12,2 +12,3 @@
+ #include <rex/ui/surface_win.h>
++#include <SDL3/SDL_video.h>
+ 
+@@ -16,2 +17,15 @@ namespace ui {
+ 
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++bool WinRTCoreWindowSurface::GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const {
++  int width = 0;
++  int height = 0;
++  if (!SDL_GetWindowSizeInPixels(sdl_window_, &width, &height) || width <= 0 || height <= 0) {
++    return false;
++  }
++  width_out = uint32_t(width);
++  height_out = uint32_t(height);
++  return true;
++}
++#endif
++
+ #if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP | WINAPI_PARTITION_GAMES)
+diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+index 6782cce..ce68d49 100644
+--- a/src/ui/window_sdl.cpp
++++ b/src/ui/window_sdl.cpp
+@@ -429,2 +429,11 @@ std::unique_ptr<Surface> WindowSDL::CreateSurfaceImpl(Surface::TypeFlags allowed
+   SDL_PropertiesID props = SDL_GetWindowProperties(sdl_window_);
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++  if (allowed_types & Surface::kTypeFlag_WinRTCoreWindow) {
++    auto* window = static_cast<IUnknown*>(
++        SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WINRT_WINDOW_POINTER, nullptr));
++    if (window) {
++      return std::make_unique<WinRTCoreWindowSurface>(window, sdl_window_);
++    }
++  }
++#else
+   if (allowed_types & Surface::kTypeFlag_Win32Hwnd) {
+@@ -438,2 +447,3 @@ std::unique_ptr<Surface> WindowSDL::CreateSurfaceImpl(Surface::TypeFlags allowed
+   }
++#endif
+ #elif REX_PLATFORM_MAC
+diff --git a/src/ui/windowed_app_context_sdl.cpp b/src/ui/windowed_app_context_sdl.cpp
+index 796cec2..7f30dc5 100644
+--- a/src/ui/windowed_app_context_sdl.cpp
++++ b/src/ui/windowed_app_context_sdl.cpp
+@@ -41,2 +41,5 @@ SDLWindowedAppContext::~SDLWindowedAppContext() {
+ bool SDLWindowedAppContext::Initialize() {
++#if REX_PLATFORM_WIN32 && WINAPI_FAMILY == WINAPI_FAMILY_APP
++  SDL_SetHint(SDL_HINT_JOYSTICK_WGI, "1");
++#endif
+   // Picked before SDL_InitSubSystem, long before a graphics instance can say
+diff --git a/src/ui/windowed_app_main_sdl.cpp b/src/ui/windowed_app_main_sdl.cpp
+index 96b9c12..e4d4ad4 100644
+--- a/src/ui/windowed_app_main_sdl.cpp
++++ b/src/ui/windowed_app_main_sdl.cpp
+@@ -34,4 +34,11 @@
+ #include <objbase.h>
++#if WINAPI_FAMILY != WINAPI_FAMILY_APP
+ #include <shellapi.h>
+ #endif
++#endif
++
++#if REX_PLATFORM_WIN32 && WINAPI_FAMILY == WINAPI_FAMILY_APP
++#define SDL_MAIN_HANDLED
++#include <SDL3/SDL_main.h>
++#endif
+ 
+@@ -51,3 +58,3 @@ int RunWindowedApp(int argc, char** argv) {
+ 
+-#if REX_PLATFORM_WIN32
++#if REX_PLATFORM_WIN32 && WINAPI_FAMILY != WINAPI_FAMILY_APP
+     // Apartment-threaded COM for shell dialogs.
+@@ -84,3 +91,3 @@ int RunWindowedApp(int argc, char** argv) {
+ 
+-#if REX_PLATFORM_WIN32
++#if REX_PLATFORM_WIN32 && WINAPI_FAMILY != WINAPI_FAMILY_APP
+   CoUninitialize();
+@@ -91,3 +98,3 @@ int RunWindowedApp(int argc, char** argv) {
+ 
+-#if REX_PLATFORM_WIN32
++#if REX_PLATFORM_WIN32 && WINAPI_FAMILY != WINAPI_FAMILY_APP
+ // Convert wide argv from CommandLineToArgvW to UTF-8 for cvar::Init.
+@@ -115,3 +122,9 @@ std::vector<std::string> WideArgsToUtf8(int argc, wchar_t** wargv) {
+ 
+-#if REX_PLATFORM_WIN32
++#if REX_PLATFORM_WIN32 && WINAPI_FAMILY == WINAPI_FAMILY_APP
++
++int CALLBACK WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
++  return SDL_RunApp(0, nullptr, RunWindowedApp, nullptr);
++}
++
++#elif REX_PLATFORM_WIN32
+ 
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+index b148128..46234c5 100644
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -43,5 +43,8 @@ set(REQUIRED_SUBMODULES
+     imgui
+-    sdl3
+ )
+ 
++if(NOT REXGLUE_SDL3_DIR)
++    list(APPEND REQUIRED_SUBMODULES sdl3)
++endif()
++
+ if(REXGLUE_USE_VULKAN)
+@@ -128,3 +131,3 @@ target_compile_options(aes128 PRIVATE -w)
+ # Uses cabextract version which has all needed headers in one place
+-set(MSPACK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libmspack/cabextract/mspack")
++set(MSPACK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libmspack/libmspack/mspack")
+ add_library(mspack STATIC
+@@ -335,3 +338,5 @@ endif()
+ 
+-add_subdirectory(sdl3)
++if(NOT REXGLUE_SDL3_DIR)
++    add_subdirectory(sdl3)
++endif()
+ 

@@ -79,7 +79,9 @@
 #include <vector>
 
 #include <windows.h>
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
 #include <mmsystem.h>
+#endif
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -110,7 +112,9 @@
 // burstlimit_menusound.cpp: the game's menu sounds (0 move, 5 a menu opens, 6 it closes).
 void BurstLimitPlayMenuSound(int sound);
 
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
 #pragma comment(lib, "winmm.lib")
+#endif
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfreadwrite.lib")
 #pragma comment(lib, "mfuuid.lib")
@@ -559,6 +563,14 @@ float GameEffectsVolume(int* level_out = nullptr) {
   return std::isfinite(factor) ? std::clamp(factor, 0.0f, 1.0f) : 1.0f;
 }
 
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+class ChimePlayer {
+ public:
+  void Play(std::vector<int16_t>) {}
+  uint32_t PlayedSamples() { return 0; }
+  void Stop() {}
+};
+#else
 class ChimePlayer {
  public:
   ~ChimePlayer() { Stop(); }
@@ -623,6 +635,7 @@ class ChimePlayer {
   WAVEHDR header_ = {};
   std::vector<int16_t> pcm_;
 };
+#endif
 
 ChimePlayer& Player() {
   static ChimePlayer player;

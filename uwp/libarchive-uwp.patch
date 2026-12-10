@@ -1,0 +1,39 @@
+diff --git a/libarchive/archive_write_add_filter_zstd.c b/libarchive/archive_write_add_filter_zstd.c
+index c814c12..56381ff 100644
+--- a/libarchive/archive_write_add_filter_zstd.c
++++ b/libarchive/archive_write_add_filter_zstd.c
+@@ -281,7 +281,7 @@ archive_compressor_zstd_options(struct archive_write_filter *f, const char *key,
+ 		if (threads == 0) {
+ 			threads = sysconf(_SC_NPROCESSORS_ONLN);
+ 		}
+-#elif !defined(__CYGWIN__) && defined(_WIN32_WINNT) && \
++#elif !defined(__CYGWIN__) && (!defined(WINAPI_FAMILY) || WINAPI_FAMILY != WINAPI_FAMILY_APP) && defined(_WIN32_WINNT) && \
+     _WIN32_WINNT >= 0x0601 /* _WIN32_WINNT_WIN7 */
+ 		if (threads == 0) {
+ 			DWORD winCores = GetActiveProcessorCount(
+diff --git a/libarchive/archive_write_set_format_7zip.c b/libarchive/archive_write_set_format_7zip.c
+index f3754ee..66a46cc 100644
+--- a/libarchive/archive_write_set_format_7zip.c
++++ b/libarchive/archive_write_set_format_7zip.c
+@@ -529,7 +529,7 @@ _7z_options(struct archive_write *a, const char *key, const char *value)
+ 		if (threads == 0) {
+ #if defined(HAVE_SYSCONF) && defined(_SC_NPROCESSORS_ONLN)
+ 			threads = sysconf(_SC_NPROCESSORS_ONLN);
+-#elif !defined(__CYGWIN__) && defined(_WIN32_WINNT) && \
++#elif !defined(__CYGWIN__) && (!defined(WINAPI_FAMILY) || WINAPI_FAMILY != WINAPI_FAMILY_APP) && defined(_WIN32_WINNT) && \
+ 	_WIN32_WINNT >= 0x0601 /* _WIN32_WINNT_WIN7 */
+ 			DWORD winCores = GetActiveProcessorCount(
+ 				ALL_PROCESSOR_GROUPS);
+diff --git a/libarchive/archive_write_set_format_zip.c b/libarchive/archive_write_set_format_zip.c
+index 3e99f85..e4be529 100644
+--- a/libarchive/archive_write_set_format_zip.c
++++ b/libarchive/archive_write_set_format_zip.c
+@@ -454,7 +454,7 @@ archive_write_zip_options(struct archive_write *a, const char *key,
+ 			zip->threads = lzma_cputhreads();
+ #elif defined(HAVE_SYSCONF) && defined(_SC_NPROCESSORS_ONLN)
+ 			zip->threads = sysconf(_SC_NPROCESSORS_ONLN);
+-#elif !defined(__CYGWIN__) && defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0601
++#elif !defined(__CYGWIN__) && (!defined(WINAPI_FAMILY) || WINAPI_FAMILY != WINAPI_FAMILY_APP) && defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0601
+ 			/* Windows 7 and up */
+ 			DWORD activeProcs = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+ 			zip->threads = activeProcs <= SHRT_MAX ? (short)activeProcs : SHRT_MAX;

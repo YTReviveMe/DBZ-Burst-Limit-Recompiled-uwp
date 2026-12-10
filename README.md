@@ -307,7 +307,7 @@ version - please attach it to an issue.
 | [Python](https://www.python.org/downloads/) | 3 (tested with 3.10) | Patches the recompiled code for rollback (`python` or `py` on `PATH`). |
 
 About 15 GB of free disk space is needed for the SDK dependencies and build output. A full first build takes
-10–30 minutes depending on your CPU.
+10 to 30 minutes depending on your CPU.
 
 ---
 

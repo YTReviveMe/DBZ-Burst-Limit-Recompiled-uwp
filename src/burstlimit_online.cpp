@@ -313,6 +313,12 @@ void BurstLimitOnlineUpdateVersion(const std::string& mods) {
 // At startup (OnPreSetup, after BurstLimitModsSetup): what the lobby layer
 // needs from the game.
 void BurstLimitOnlineSetup() {
+#if defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_APP
+  if (rex::cvar::GetFlagByName("online_lobby_url").empty()) {
+    rex::cvar::SetFlagByName("online_lobby_url",
+                            "wss://burstlimit-lobby.azoxrag2.workers.dev/v1/ws");
+  }
+#endif
   BurstLimitOnlineUpdateVersion(BurstLimitModsOnlineTag());
   // A different frame driver step on the two PCs is a desync (the battle runs
   // step + 1 frames per input frame), so the guest takes the host's values.

@@ -30,7 +30,9 @@
 #include <vector>
 
 #include <windows.h>
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
 #include <shellapi.h>
+#endif
 #include <winhttp.h>
 #include <xinput.h>
 
@@ -613,9 +615,11 @@ class StartScreen final : public rex::ui::ImGuiDialog {
     if (pack.state != PackState::kOff && pack.state != PackState::kInstalled) {
       rows.push_back({Action::kTexPack, pack.text, "", pack.state == PackState::kError ? kRed : kGreen});
     }
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
     if (pack.state == PackState::kError) {
       rows.push_back({Action::kTexPackPage, "Open the pack link in your browser", "", kGreen});
     }
+#endif
     main_mods_row_ = int(rows.size());
     rows.push_back({Action::kMods, "Mods"});
     rows.push_back({Action::kSettings, "Settings"});
@@ -625,12 +629,12 @@ class StartScreen final : public rex::ui::ImGuiDialog {
     if (pack.state == PackState::kError && !pack.error.empty()) {
       lines.push_back({"HD Texture Pack: " + pack.error, kRed});
     } else if (pack.state == PackState::kPreparing) {
-      lines.push_back({"Made once on this PC so the HD textures load fast. You can play meanwhile - "
+      lines.push_back({"Made once so the HD textures load fast. You can play meanwhile - "
                        "loads are quicker once it's done.",
                        kMuted});
     } else if (pack.state == PackState::kAvailable) {
-      lines.push_back({"Downloads the HD texture pack into textures/replace and prepares it for fast "
-                       "loading.",
+      lines.push_back({"Downloads the HD texture pack to the location selected in "
+                       "Settings > Graphics > HD pack storage.",
                        kMuted});
     }
     if ((pack.state == PackState::kDone || pack.state == PackState::kPreparing) &&
@@ -803,7 +807,9 @@ class StartScreen final : public rex::ui::ImGuiDialog {
         const fs::path folder = ExeDirectory() / "mods";
         std::error_code ec;
         fs::create_directories(folder, ec);
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
         ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#endif
         break;
       }
       case Action::kBack:

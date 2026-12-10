@@ -1,0 +1,22 @@
+diff --git a/include/CLI/impl/Argv_inl.hpp b/include/CLI/impl/Argv_inl.hpp
+index b0700a8..f05350b 100644
+--- a/include/CLI/impl/Argv_inl.hpp
++++ b/include/CLI/impl/Argv_inl.hpp
+@@ -63,6 +63,9 @@ namespace detail {
+ 
+ #ifdef _WIN32
+ CLI11_INLINE std::vector<std::string> compute_win32_argv() {
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++    return {};
++#else
+     std::vector<std::string> result;
+     int argc = 0;
+ 
+@@ -81,6 +84,7 @@ CLI11_INLINE std::vector<std::string> compute_win32_argv() {
+     }
+ 
+     return result;
++#endif
+ }
+ #endif
+ 

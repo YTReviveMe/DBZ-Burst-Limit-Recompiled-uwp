@@ -32,7 +32,7 @@
 #include <rex/memory/utils.h>
 #include <rex/system/interfaces/native_gpu.h>
 
-REXCVAR_DECLARE(int32_t, native_trace_frames);
+REXCVAR_DECLARE(int32_t, native_log_frames);
 
 REXCVAR_DEFINE_INT32(native_dump_calls, 0, "Debug",
                      "Testing: log the command buffer packets of the next N ClearF / Resolve "
@@ -492,8 +492,8 @@ void BurstLimitNativeScope(rex::system::INativeGpu* native, uint8_t* base) {
   if (!start || end < start || end - start > kMaxScopeBytes) {
     // The library writes somewhere else (its 4800-byte emergency buffer):
     // that goes through the ring in order.
-    if (REXCVAR_GET(native_trace_frames) > 0) {
-      REXLOG_INFO("Native trace: scope resync {:08X} -> {:08X} (segment {:08X})", start, end,
+    if (REXCVAR_GET(native_log_frames) > 0) {
+      REXLOG_INFO("Native log: scope resync {:08X} -> {:08X} (segment {:08X})", start, end,
                   segment);
     }
     g_scope.resyncs.fetch_add(1, std::memory_order_relaxed);
@@ -509,9 +509,9 @@ void BurstLimitNativeScope(rex::system::INativeGpu* native, uint8_t* base) {
   rex::system::NativeScopeResult result;
   native->ExecuteScope(GuestPhysical(start), (end - start) / 4, &result, writes, write_count);
   g_pending_values.clear();
-  if (REXCVAR_GET(native_trace_frames) > 0) {
+  if (REXCVAR_GET(native_log_frames) > 0) {
     REXLOG_INFO(
-        "Native trace: scope {:08X}..{:08X} (segment {:08X}): ran {} left {}{} [{:08X} {:08X}, "
+        "Native log: scope {:08X}..{:08X} (segment {:08X}): ran {} left {}{} [{:08X} {:08X}, "
         "{:08X} {:08X}, {:08X} {:08X}, {:08X} {:08X}]",
         start, end, segment, result.executed_packets, result.left_packets,
         result.ok ? "" : " FAILED", result.left_headers[0], result.left_headers[1],

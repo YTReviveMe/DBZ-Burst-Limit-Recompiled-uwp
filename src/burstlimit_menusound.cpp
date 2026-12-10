@@ -23,7 +23,9 @@
 #include <vector>
 
 #include <windows.h>
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
 #include <mmsystem.h>
+#endif
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -31,7 +33,9 @@
 #include "burstlimit_cpk.h"
 #include "burstlimit_gamesound.h"
 
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
 #pragma comment(lib, "winmm.lib")
+#endif
 
 REXCVAR_DEFINE_BOOL(menu_sounds, true, "Patches",
                     "The game's menu sounds in the start screen and the settings menu");
@@ -449,10 +453,12 @@ void BurstLimitPlayMenuSound(int sound) {
   std::lock_guard<std::mutex> lock(g_mutex);
   const std::vector<uint8_t>& wav = g_wavs[size_t(sound)];
   if (!wav.empty()) {
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
     // The buffers are never freed or changed after loading: safe for async.
     const BOOL played = PlaySoundW(reinterpret_cast<LPCWSTR>(wav.data()), nullptr,
                                    SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
     REXLOG_DEBUG("Menu sounds: {} {}", kSoundNames[size_t(sound)], played ? "played" : "failed");
+#endif
   }
 }
 

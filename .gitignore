@@ -8,6 +8,7 @@
 # Game files (never commit copyrighted game data)
 /game_data_root/
 *.xex
+*.iso
 *.CPK
 *.cpk
 
@@ -20,8 +21,20 @@
 
 # Local runtime files
 *.log
+*.dmp
+*.mdmp
+*.hang.txt
 /burstlimit.toml
 /isenseconfig/
+.env
+.env.local
+*.pfx
+*.p12
+*.appx
+*.appxbundle
+*.msix
+*.msixbundle
+*.pdb
 
 # Third-party SDKs that cannot be redistributed
 /third_party/discord_social_sdk/

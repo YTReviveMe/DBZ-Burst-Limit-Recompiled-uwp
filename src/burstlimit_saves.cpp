@@ -34,7 +34,9 @@
 #include <vector>
 
 #include <windows.h>
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
 #include <shellapi.h>
+#endif
 
 #include <fmt/format.h>
 
@@ -641,12 +643,16 @@ std::filesystem::path FreeName(const std::string& stem) {
 void OpenSavesFolder(const std::filesystem::path& select) {
   std::error_code error;
   std::filesystem::create_directories(SavesFolder(), error);
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  SetStatus("Saves folder: " + SavesFolder().string(), false);
+#else
   if (!select.empty()) {
     const std::wstring arguments = L"/select,\"" + select.wstring() + L"\"";
     ShellExecuteW(nullptr, L"open", L"explorer.exe", arguments.c_str(), nullptr, SW_SHOWNORMAL);
   } else {
     ShellExecuteW(nullptr, L"open", SavesFolder().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
   }
+#endif
 }
 
 void ExportSave() {

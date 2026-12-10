@@ -2,6 +2,7 @@
 // way to fetch, check, extract and prepare a texture pack from texture_pack_url.
 #pragma once
 
+#include <filesystem>
 #include <functional>
 #include <string>
 
@@ -28,6 +29,7 @@ struct BurstLimitTexPackStatus {
 
 // texture_pack_url is set.
 bool BurstLimitTexPackConfigured();
+void BurstLimitTexPackChooseStorage(const std::filesystem::path& local_folder);
 // Starts the download / install on a thread of its own (nothing when one is running or there's no
 // URL). save_config saves burstlimit.toml (texture_replace_enabled is switched on at the end).
 void BurstLimitTexPackStart(std::function<void()> save_config);

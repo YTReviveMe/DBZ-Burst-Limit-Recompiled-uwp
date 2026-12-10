@@ -60,7 +60,7 @@ REXCVAR_DEFINE_BOOL(gpu_native_verify, false, "Debug",
                     "run the library's way and compared (the library's packets render)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DECLARE(int32_t, native_trace_frames);
+REXCVAR_DECLARE(int32_t, native_log_frames);
 
 void BurstLimitNativeScopeAddWrite(uint8_t* base, uint32_t device, uint32_t first_register,
                                    const uint8_t* values, uint32_t count);

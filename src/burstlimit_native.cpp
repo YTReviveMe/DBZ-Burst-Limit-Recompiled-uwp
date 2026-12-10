@@ -67,7 +67,7 @@ REXCVAR_DEFINE_BOOL(native_pacing_stats, false, "Debug",
                     "and the present intervals for native_stats (both renderers)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DEFINE_INT32(native_trace_frames, 0, "Debug",
+REXCVAR_DEFINE_INT32(native_log_frames, 0, "Debug",
                      "Testing: log every scope, kick and drain of the native renderer for this "
                      "many frames (counts down at each Swap)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -585,9 +585,9 @@ extern "C" REX_FUNC(sub_820BB348) {
 REX_EXTERN(__imp__sub_820B64C0);
 extern "C" REX_FUNC(sub_820B64C0) {
   if (rex::system::INativeGpu* native = NativeGpu()) {
-    if (const int32_t trace = REXCVAR_GET(native_trace_frames); trace > 0) {
-      REXLOG_INFO("Native trace: Swap ({} more frames)", trace - 1);
-      rex::cvar::SetFlagByName("native_trace_frames", std::to_string(trace - 1));
+    if (const int32_t frames = REXCVAR_GET(native_log_frames); frames > 0) {
+      REXLOG_INFO("Native log: Swap ({} more frames)", frames - 1);
+      rex::cvar::SetFlagByName("native_log_frames", std::to_string(frames - 1));
     }
     g_native.swaps.fetch_add(1, std::memory_order_relaxed);
     BurstLimitNativeDeviceFrame();
@@ -624,8 +624,8 @@ extern "C" REX_FUNC(sub_820AE690) {
   __imp__sub_820AE690(ctx, base);
   t_in_kick = false;
   BurstLimitNativeScopeRestart(base);
-  if (REXCVAR_GET(native_trace_frames) > 0) {
-    REXLOG_INFO("Native trace: KickOff -> {:08X}", ctx.r3.u32);
+  if (REXCVAR_GET(native_log_frames) > 0) {
+    REXLOG_INFO("Native log: KickOff -> {:08X}", ctx.r3.u32);
   }
 }
 
@@ -642,8 +642,8 @@ extern "C" REX_FUNC(sub_820ADC38) {
   __imp__sub_820ADC38(ctx, base);
   t_in_kick = false;
   BurstLimitNativeScopeRestart(base);
-  if (REXCVAR_GET(native_trace_frames) > 0) {
-    REXLOG_INFO("Native trace: new segment -> {:08X}", ctx.r3.u32);
+  if (REXCVAR_GET(native_log_frames) > 0) {
+    REXLOG_INFO("Native log: new segment -> {:08X}", ctx.r3.u32);
   }
 }
 
@@ -655,8 +655,8 @@ extern "C" REX_FUNC(sub_820ADFB0) {
   if (rex::system::INativeGpu* native = NativeGpu()) {
     g_native.segment_kicks.fetch_add(1, std::memory_order_relaxed);
     const rex::system::NativeDrainState state = native->TryDrain();
-    if (REXCVAR_GET(native_trace_frames) > 0) {
-      REXLOG_INFO("Native trace: segment kick {:08X} ({:08X}), drain {}",
+    if (REXCVAR_GET(native_log_frames) > 0) {
+      REXLOG_INFO("Native log: segment kick {:08X} ({:08X}), drain {}",
                   rex::memory::load_and_swap<uint32_t>(base + segment + 4),
                   rex::memory::load_and_swap<uint32_t>(base + segment), uint32_t(state));
     }
@@ -668,8 +668,8 @@ extern "C" REX_FUNC(sub_820AE868) {
   const uint32_t callback = ctx.r6.u32;
   __imp__sub_820AE868(ctx, base);
   if (NativeGpu()) {
-    if (REXCVAR_GET(native_trace_frames) > 0) {
-      REXLOG_INFO("Native trace: InsertCallback {:08X}", callback);
+    if (REXCVAR_GET(native_log_frames) > 0) {
+      REXLOG_INFO("Native log: InsertCallback {:08X}", callback);
     }
     if (callback == kFrameStartCallback) {
       t_frame_kick_armed = true;
@@ -732,8 +732,8 @@ bool BurstLimitNativeGpuWait() {
   }
   g_native.waits.fetch_add(1, std::memory_order_relaxed);
   const rex::system::NativeDrainState state = native->TryDrain();
-  if (REXCVAR_GET(native_trace_frames) > 0) {
-    REXLOG_INFO("Native trace: wait, drain {}", uint32_t(state));
+  if (REXCVAR_GET(native_log_frames) > 0) {
+    REXLOG_INFO("Native log: wait, drain {}", uint32_t(state));
   }
   native->WaitForRingProgress(2000);
   return true;

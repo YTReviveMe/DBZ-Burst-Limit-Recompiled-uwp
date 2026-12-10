@@ -114,10 +114,16 @@ endmacro()
 # codegen, including one a project assembles itself rather than taking the
 # library rexglue_setup_target() builds. The stamp comes first: the DEPFILE
 # names it.
+set(REXGLUE_CODEGEN_EXECUTABLE "" CACHE FILEPATH "Host code generator")
+if(REXGLUE_CODEGEN_EXECUTABLE)
+    set(_rexglue_codegen_command "${REXGLUE_CODEGEN_EXECUTABLE}")
+else()
+    set(_rexglue_codegen_command $<TARGET_FILE:rex::rexglue>)
+endif()
 add_custom_command(
     OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/generated/default/codegen.build.stamp"
            ${REXGLUE_ENTRYPOINT_GENERATED_SOURCES}
-    COMMAND $<TARGET_FILE:rex::rexglue> codegen ${CMAKE_CURRENT_SOURCE_DIR}/burstlimit_manifest.toml
+    COMMAND ${_rexglue_codegen_command} codegen ${CMAKE_CURRENT_SOURCE_DIR}/burstlimit_manifest.toml
     DEPFILE "${CMAKE_CURRENT_SOURCE_DIR}/generated/default/codegen.d"
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     COMMENT "Generating recompiled code for burstlimit"

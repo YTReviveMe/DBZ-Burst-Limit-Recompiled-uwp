@@ -1,32 +1,3 @@
-// "Download HD Texture Pack": fetches a texture pack from texture_pack_url, checks it, extracts it
-// into textures\replace and makes its fast-loading copy (texture_pack_cache.h).
-//
-// texture_pack_url is an archive link (.zip / .rar / .7z, or a Google Drive share link - then
-// texture_pack_size / texture_pack_sha256 / texture_pack_credit describe it) or a small TOML
-// catalog:
-//
-//   [pack]
-//   name = "HD Texture Pack"
-//   format = "zip"                 # zip | rar | 7z - what Windows' own tar.exe reads
-//   size = 7899496105              # bytes of the whole archive (all parts joined)
-//   extracted_size = 7945652836    # bytes of the extracted files (free-space check)
-//   files = 3033                   # optional: number of files (extraction progress)
-//   sha256 = "..."                 # optional: of the whole archive (checked before extracting)
-//   credit = "..."                 # optional: shown when it's installed
-//   url = "https://..."            # one file, or:
-//   repo = "owner/name"            # parts as GitHub release asset ids:
-//   parts = [123, 124]             #   https://api.github.com/repos/<repo>/releases/assets/<id>
-//                                  # (or parts = ["https://...", ...]); joined in this order
-//
-// Downloads go through WinHTTP (TLS 1.2 / 1.3; proxy: automatic, then the system default, then
-// none; redirects followed; a part already partly there is resumed with a Range request), with
-// the system curl.exe as the fallback. Google Drive: share links become the direct download
-// (drive.usercontent.google.com, confirm=t); its "can't scan for viruses" page is followed, its
-// quota / rate-limit pages become a clear error (the start screen then offers the link in the
-// browser). Extraction: libarchive built into the game (BURSTLIMIT_HAVE_LIBARCHIVE: RAR5 / RAR /
-// zip / 7z on every Windows and under Wine / Proton), then the system tar.exe (Windows 10 1803+;
-// Windows 10's libarchive 3.3 has no RAR5). Absolute paths and ".." are never written.
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -44,7 +15,9 @@
 #include <cctype>
 
 #include <windows.h>
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
 #include <shellapi.h>
+#endif
 #include <bcrypt.h>
 #include <winhttp.h>
 
@@ -138,7 +111,6 @@ std::string Lower(std::string text) {
 }
 
 fs::path TexturesFolder() {
-  // (texture_folder is the renderer plugin's cvar: read by name.)
   const std::string configured = rex::cvar::GetFlagByName("texture_folder");
   if (!configured.empty()) return rex::to_path(configured);
   return rex::filesystem::GetExecutableFolder() / "textures";
@@ -187,8 +159,12 @@ bool OnWine() {
 // What to do by hand when the game can't (the start screen's / F1's "Open in browser" item then
 // extracting the archive's replace folder into textures - see their help texts).
 std::string ManualHint() {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  return {};
+#else
   return OnWine() ? " - or use Open in browser and extract it by hand (file manager)"
                   : " - or use Open in browser and extract it by hand";
+#endif
 }
 
 // Google Drive: the file id of a share / open / download link ("" = not a Drive link).
@@ -397,6 +373,9 @@ std::string WinHttpDownload(const std::wstring& url, const fs::path& file, uint6
 // The system curl.exe (Windows 10 1803+), when WinHTTP can't (old TLS stacks, odd proxies).
 std::string CurlDownload(const std::string& url, const fs::path& file,
                          const std::function<bool(uint64_t)>& progress) {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  return "system curl unavailable";
+#else
   wchar_t system[MAX_PATH] = {};
   GetSystemDirectoryW(system, MAX_PATH);
   const fs::path curl = fs::path(system) / "curl.exe";
@@ -427,6 +406,7 @@ std::string CurlDownload(const std::string& url, const fs::path& file,
   CloseHandle(process.hProcess);
   if (cancelled) return "cancelled";
   return code == 0 ? std::string() : "curl.exe failed (" + std::to_string(code) + ")";
+#endif
 }
 
 // Downloads `url` into `file`, resuming what's there. Proxy: automatic, the system default, none;
@@ -648,6 +628,10 @@ std::string ExtractLibarchive(const fs::path& archive_path, const fs::path& fold
       ++refused;
       continue;
     }
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+    const std::string extension = Lower(relative.extension().string());
+    if (extension != ".png" && extension != ".dds") continue;
+#endif
     const fs::path target = folder / relative;
     std::error_code ec;
     fs::create_directories(target.parent_path(), ec);
@@ -691,6 +675,9 @@ std::string ExtractLibarchive(const fs::path& archive_path, const fs::path& fold
 
 // tar.exe -xvf archive -C folder; progress = lines tar writes (one per file).
 std::string Extract(const fs::path& archive, const fs::path& folder, Job& job) {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  return "system archive extraction unavailable";
+#else
   wchar_t system[MAX_PATH] = {};
   GetSystemDirectoryW(system, MAX_PATH);
   const fs::path tar = fs::path(system) / "tar.exe";
@@ -771,6 +758,7 @@ std::string Extract(const fs::path& archive, const fs::path& folder, Job& job) {
   CloseHandle(process.hProcess);
   if (job.stop) return "cancelled";
   return code == 0 ? std::string() : "tar.exe couldn't extract it (" + last_line + ")";
+#endif
 }
 
 // libarchive in the game first (RAR5 everywhere, Wine / Proton too), then the system tar.exe.
@@ -906,7 +894,7 @@ void Run(std::string url, std::function<void()> save_config) {
     uint64_t before = 0;  // bytes of the parts already done
     std::vector<fs::path> part_files;
     for (size_t i = 0; i < pack.parts.size(); ++i) {
-      const fs::path part = work / ("pack." + extension + ".part" + std::to_string(i + 1));
+      const fs::path part = work / ("pack.part" + std::to_string(i + 1) + "." + extension);
       part_files.push_back(part);
       const fs::path done_mark = fs::path(part).concat(L".done");
       if (!fs::exists(done_mark, ec)) {
@@ -1003,8 +991,41 @@ void Run(std::string url, std::function<void()> save_config) {
 
 }  // namespace
 
+void BurstLimitTexPackChooseStorage(const fs::path& local_folder) {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  if (!rex::cvar::GetFlagByName("texture_folder").empty()) return;
+
+  const fs::path internal = local_folder / L"textures";
+  fs::path selected = internal;
+  if (!PackInstalled(internal)) {
+    const fs::path external = L"E:\\BurstLimit\\textures";
+    std::error_code ec;
+    if (fs::is_directory(external.parent_path(), ec)) {
+      fs::create_directories(external, ec);
+      if (!ec) {
+        const fs::path check = external /
+            (L"burstlimit_storage_" + std::to_wstring(GetTickCount64()) + L".png");
+        std::ofstream file(check, std::ios::binary | std::ios::trunc);
+        const bool writable = bool(file);
+        file.close();
+        if (writable && fs::remove(check, ec)) {
+          selected = external;
+        }
+      }
+    }
+  }
+  rex::cvar::SetFlagByName("texture_folder", rex::path_to_utf8(selected));
+#else
+  (void)local_folder;
+#endif
+}
+
 bool BurstLimitTexPackConfigured() {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP && !defined(BURSTLIMIT_HAVE_LIBARCHIVE)
+  return false;
+#else
   return !REXCVAR_GET(texture_pack_url).empty();
+#endif
 }
 
 // Starts the download / install (nothing when one is running or there's no URL).
@@ -1026,10 +1047,14 @@ void BurstLimitTexPackStart(std::function<void()> save_config) {
 // The pack's link in the browser (texture_pack_url: for Google Drive its page with a Download
 // button) - the way round Drive's download limit, then extract the archive by hand.
 void BurstLimitTexPackOpenPage() {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  return;
+#else
   const std::string url = REXCVAR_GET(texture_pack_url);
   if (!SafeUrl(url)) return;
   REXLOG_INFO("Texture pack: opening {} in the browser", url);
   ShellExecuteW(nullptr, L"open", Widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#endif
 }
 
 void BurstLimitTexPackCancel() {

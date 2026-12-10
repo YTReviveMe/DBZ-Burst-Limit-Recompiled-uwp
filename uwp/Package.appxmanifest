@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap rescap">
+  <Identity Name="BurstLimit.UWP" Publisher="CN=BurstLimitDev" Version="0.8.4.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Dragon Ball Z: Burst Limit</DisplayName>
+    <PublisherDisplayName>Burst Limit</PublisherDisplayName>
+    <Logo>Assets\Logo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Universal" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+    <PackageDependency Name="Microsoft.VCLibs.140.00" MinVersion="14.0.33519.0"
+                       Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-US" />
+  </Resources>
+  <Applications>
+    <Application Id="BurstLimit" Executable="burstlimit.exe" EntryPoint="burstlimit.App">
+      <uap:VisualElements DisplayName="Dragon Ball Z: Burst Limit"
+                          Description="Dragon Ball Z: Burst Limit"
+                          BackgroundColor="#120D12"
+                          Square150x150Logo="Assets\Logo.png"
+                          Square44x44Logo="Assets\Logo.png" />
+      <Extensions>
+        <uap:Extension Category="windows.fileTypeAssociation">
+          <uap:FileTypeAssociation Name="burstlimitdisc">
+            <uap:SupportedFileTypes>
+              <uap:FileType>.iso</uap:FileType>
+              <uap:FileType>.xex</uap:FileType>
+              <uap:FileType>.png</uap:FileType>
+              <uap:FileType>.dds</uap:FileType>
+              <uap:FileType>.archive</uap:FileType>
+              <uap:FileType>.rar</uap:FileType>
+              <uap:FileType>.zip</uap:FileType>
+              <uap:FileType>.7z</uap:FileType>
+              <uap:FileType>.done</uap:FileType>
+              <uap:FileType>.rxt</uap:FileType>
+              <uap:FileType>.bin</uap:FileType>
+              <uap:FileType>.tmp</uap:FileType>
+            </uap:SupportedFileTypes>
+          </uap:FileTypeAssociation>
+        </uap:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <Capability Name="internetClientServer" />
+    <Capability Name="privateNetworkClientServer" />
+    <uap:Capability Name="removableStorage" />
+  </Capabilities>
+</Package>

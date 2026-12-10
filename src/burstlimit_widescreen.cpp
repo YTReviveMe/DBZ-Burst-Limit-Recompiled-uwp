@@ -15,7 +15,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -116,11 +115,6 @@ void ReconcileDrawScale(float aspect) {
   }
 }
 
-// Update() and BurstLimitSyncDrawScaleX(): from the polling thread and from
-// cvar callbacks (also the ones the X scale change sets off, on the same
-// thread).
-std::recursive_mutex g_update_mutex;
-
 // Online (and with widescreen_debug_gpu_projection) the GPU widens the
 // scene instead of the game's projections.
 bool GpuProjection() {
@@ -128,7 +122,6 @@ bool GpuProjection() {
 }
 
 void Update() {
-  std::lock_guard<std::recursive_mutex> lock(g_update_mutex);
   const float aspect = ConfiguredAspect();
   const bool wide = aspect > kGuestAspect * 1.001f;
   const float scale_x = wide ? kGuestAspect / aspect : 1.0f;
@@ -437,6 +430,5 @@ float BurstLimitWidescreenProjectionScaleX() {
 // draw_resolution_scale_x from the current Y scale and aspect ratio
 // (DrawScaleXForY), for the Resolution and the graphics presets.
 void BurstLimitSyncDrawScaleX() {
-  std::lock_guard<std::recursive_mutex> lock(g_update_mutex);
   ReconcileDrawScale(ConfiguredAspect());
 }

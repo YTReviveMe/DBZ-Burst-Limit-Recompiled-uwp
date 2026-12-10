@@ -1,19 +1,10 @@
-// First start without the game files: the player picks their Dragon Ball Z:
-// Burst Limit (USA) Xbox 360 disc image and its files are copied into
-// game_data_root next to burstlimit.exe, then the game starts.
-//
-// The disc is read with the SDK's XDVDFS reader (DiscImageDevice). Only the
-// USA default.xex works with this build, so its SHA-1 is checked before
-// anything is copied. default.xex is written last: it's what marks the
-// folder as installed (BurstlimitApp::OnConfigurePaths), so a copy that
-// stops halfway just starts over next time.
-
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -24,7 +15,14 @@
 
 #include <windows.h>
 #include <bcrypt.h>
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Storage.h>
+#include <winrt/Windows.Storage.Streams.h>
+#else
 #include <commdlg.h>
+#endif
 
 #include <imgui.h>
 
@@ -37,12 +35,13 @@
 #include <rex/ui/overlay/overlay_text.h>
 #include <rex/ui/overlay/quick_menu.h>
 
-// burstlimit_buttons.cpp: the button_icons style now (0 Xbox, 1 PlayStation, 2 Switch).
 int BurstLimitButtonStyleNow();
 rex::ui::ButtonGlyphs BurstLimitGlyphsForStyle(int style);
 
 #pragma comment(lib, "bcrypt.lib")
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP
 #pragma comment(lib, "comdlg32.lib")
+#endif
 
 REXCVAR_DEFINE_STRING(install_iso, "", "Setup",
                       "First start without the game files: install from this disc image "
@@ -50,8 +49,6 @@ REXCVAR_DEFINE_STRING(install_iso, "", "Setup",
 
 namespace {
 
-// SHA-1 of the USA default.xex (media ID 036A7E66), the one the
-// recompilation was made from.
 constexpr char kUsaXexSha1[] = "aec598f88cf51181fc377b148e0b1ad30db4485c";
 
 std::string Sha1Hex(const uint8_t* data, size_t size) {
@@ -91,7 +88,6 @@ struct CopyItem {
   std::filesystem::path relative;
 };
 
-// Every file under `entry` except the console's system update.
 void CollectFiles(const rex::filesystem::Entry* entry, const std::filesystem::path& relative,
                   std::vector<CopyItem>& out) {
   for (const auto& child : entry->children()) {
@@ -107,6 +103,163 @@ void CollectFiles(const rex::filesystem::Entry* entry, const std::filesystem::pa
   }
 }
 
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+struct DiscFile {
+  std::filesystem::path path;
+  uint64_t offset;
+  uint32_t size;
+};
+
+class DiscReader {
+ public:
+  explicit DiscReader(const std::filesystem::path& path) {
+    if (_wcsicmp(path.root_name().c_str(), L"D:") == 0) {
+      CREATEFILE2_EXTENDED_PARAMETERS options = {};
+      options.dwSize = sizeof(options);
+      options.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+      options.dwFileFlags = FILE_FLAG_SEQUENTIAL_SCAN;
+      source_ = CreateFile2(path.c_str(), GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING,
+                            &options);
+      if (source_ == INVALID_HANDLE_VALUE) {
+        throw winrt::hresult_error(HRESULT_FROM_WIN32(GetLastError()));
+      }
+      LARGE_INTEGER size = {};
+      if (!GetFileSizeEx(source_, &size)) {
+        const DWORD error = GetLastError();
+        CloseHandle(source_);
+        source_ = INVALID_HANDLE_VALUE;
+        throw winrt::hresult_error(HRESULT_FROM_WIN32(error));
+      }
+      size_ = size.QuadPart;
+    } else {
+      stream_ = OpenFile(path).OpenReadAsync().get();
+      size_ = stream_.Size();
+    }
+  }
+
+  ~DiscReader() {
+    if (source_ != INVALID_HANDLE_VALUE) {
+      CloseHandle(source_);
+    }
+  }
+
+  bool Read(uint64_t offset, uint8_t* bytes, uint32_t size) const {
+    if (offset > size_ || size > size_ - offset) {
+      return false;
+    }
+    if (source_ != INVALID_HANDLE_VALUE) {
+      LARGE_INTEGER position;
+      position.QuadPart = offset;
+      DWORD read = 0;
+      return SetFilePointerEx(source_, position, nullptr, FILE_BEGIN) &&
+             ReadFile(source_, bytes, size, &read, nullptr) && read == size;
+    }
+    winrt::Windows::Storage::Streams::DataReader reader(stream_.GetInputStreamAt(offset));
+    if (reader.LoadAsync(size).get() != size) {
+      return false;
+    }
+    reader.ReadBytes(winrt::array_view<uint8_t>(bytes, bytes + size));
+    return true;
+  }
+
+  bool List(std::vector<DiscFile>& files) const {
+    static constexpr uint64_t offsets[] = {0, 0xFB20, 0x20600, 0x2080000, 0xFD90000};
+    uint8_t header[32] = {};
+    for (uint64_t base : offsets) {
+      if (!Read(base + 32 * 2048, header, sizeof(header)) ||
+          std::memcmp(header, "MICROSOFT*XBOX*MEDIA", 20) != 0) {
+        continue;
+      }
+      const uint32_t sector = Value32(header + 20);
+      const uint32_t size = Value32(header + 24);
+      return ReadFolder(base, sector, size, {}, files, 0);
+    }
+    return false;
+  }
+
+ private:
+  static winrt::Windows::Storage::StorageFile OpenFile(const std::filesystem::path& path) {
+    using namespace winrt::Windows::Storage;
+    if (_wcsicmp(path.root_name().c_str(), L"E:") == 0) {
+      for (const auto& drive : KnownFolders::RemovableDevices().GetFoldersAsync().get()) {
+        if (_wcsicmp(drive.Path().c_str(), path.root_path().c_str()) == 0) {
+          return drive.GetFolderAsync(path.parent_path().filename().wstring())
+              .get()
+              .GetFileAsync(path.filename().wstring())
+              .get();
+        }
+      }
+      throw winrt::hresult_error(E_ACCESSDENIED);
+    }
+    return StorageFile::GetFileFromPathAsync(path.wstring()).get();
+  }
+
+  static uint16_t Value16(const uint8_t* bytes) {
+    return uint16_t(bytes[0]) | (uint16_t(bytes[1]) << 8);
+  }
+
+  static uint32_t Value32(const uint8_t* bytes) {
+    return uint32_t(bytes[0]) | (uint32_t(bytes[1]) << 8) |
+           (uint32_t(bytes[2]) << 16) | (uint32_t(bytes[3]) << 24);
+  }
+
+  bool ReadFolder(uint64_t base, uint32_t sector, uint32_t size,
+                  const std::filesystem::path& parent, std::vector<DiscFile>& files,
+                  unsigned depth) const {
+    if (depth > 32 || size < 14 || size > (32u << 20)) {
+      return false;
+    }
+    std::vector<uint8_t> folder(size);
+    if (!Read(base + uint64_t(sector) * 2048, folder.data(), size)) {
+      return false;
+    }
+    std::vector<uint8_t> visited((size + 3) / 4);
+    std::function<bool(uint16_t)> node = [&](uint16_t ordinal) {
+      const size_t at = size_t(ordinal) * 4;
+      if (at + 14 > size || visited[ordinal]) {
+        return false;
+      }
+      visited[ordinal] = 1;
+      const uint8_t* entry = folder.data() + at;
+      const uint16_t left = Value16(entry);
+      const uint16_t right = Value16(entry + 2);
+      const uint32_t file_sector = Value32(entry + 4);
+      const uint32_t file_size = Value32(entry + 8);
+      const uint8_t attributes = entry[12];
+      const uint8_t name_size = entry[13];
+      if (!name_size || at + 14 + name_size > size ||
+          (left && !node(left))) {
+        return false;
+      }
+      const std::string name(reinterpret_cast<const char*>(entry + 14), name_size);
+      if (name == "." || name == ".." || name.find_first_of("/\\:") != std::string::npos) {
+        return false;
+      }
+      if (!(parent.empty() && _stricmp(name.c_str(), "$SystemUpdate") == 0)) {
+        const auto path = parent / std::filesystem::u8path(name);
+        if (attributes & 0x10) {
+          if (file_size && !ReadFolder(base, file_sector, file_size, path, files, depth + 1)) {
+            return false;
+          }
+        } else {
+          const uint64_t offset = base + uint64_t(file_sector) * 2048;
+          if (offset > size_ || file_size > size_ - offset) {
+            return false;
+          }
+          files.push_back({path, offset, file_size});
+        }
+      }
+      return !right || node(right);
+    };
+    return node(0);
+  }
+
+  winrt::Windows::Storage::Streams::IRandomAccessStreamWithContentType stream_{nullptr};
+  HANDLE source_ = INVALID_HANDLE_VALUE;
+  uint64_t size_ = 0;
+};
+#endif
+
 class Installer final : public rex::ui::ImGuiDialog {
  public:
   Installer(rex::ui::ImGuiDrawer* drawer, std::filesystem::path target,
@@ -117,12 +270,16 @@ class Installer final : public rex::ui::ImGuiDialog {
         done_(std::move(done)),
         defer_(std::move(defer)) {}
 
-  // --install_iso: start right away with that image.
   void StartIfGiven() {
     const std::string image = REXCVAR_GET(install_iso);
     if (!image.empty()) {
       Start(std::filesystem::u8path(image));
     }
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+    else if (const auto found = FindImage(); !found.empty()) {
+      Start(found);
+    }
+#endif
   }
 
   ~Installer() override {
@@ -134,20 +291,13 @@ class Installer final : public rex::ui::ImGuiDialog {
 
  protected:
   void OnDraw(ImGuiIO& io) override {
-    // ImGui is linked into both the runtime and this exe; draw in the
-    // runtime's context.
     ImGui::SetCurrentContext(io.Ctx);
     const State state = state_.load();
     if (state == State::kDone) {
       return;
     }
-    // The start screen's layout (burstlimit_launcher.cpp), drawn plainly: the
-    // game's art (its font, logo, Goku) isn't installed yet. 1280x720 units in
-    // the window's 16:9 middle.
     namespace text = rex::ui::overlay_text;
-    // Behind ImGui windows: the settings menu (F1, a window) opens over this.
     ImDrawList* draw = ImGui::GetBackgroundDrawList();
-    // The settings menu's button hints for the controller in use.
     const int style = BurstLimitButtonStyleNow();
     rex::ui::SetButtonGlyphs(BurstLimitGlyphsForStyle(style));
     const float frame_w = std::min(io.DisplaySize.x, io.DisplaySize.y * 16.0f / 9.0f);
@@ -156,19 +306,16 @@ class Installer final : public rex::ui::ImGuiDialog {
                         (io.DisplaySize.y - frame_w * 9.0f / 16.0f) * 0.5f);
     auto at = [&](float x, float y) { return ImVec2(origin.x + x * u, origin.y + y * u); };
 
-    // The title screen's red sky, roughly.
     draw->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 255));
     draw->AddRectFilledMultiColor(at(0, 0), at(1280, 720), IM_COL32(58, 10, 16, 255),
                                   IM_COL32(104, 26, 30, 255), IM_COL32(52, 12, 18, 255),
                                   IM_COL32(18, 4, 8, 255));
-    // A soft glow where the title screen's aura is.
     for (int i = 0; i < 8; ++i) {
       draw->AddCircleFilled(at(940, 300), (360.0f - 40.0f * float(i)) * u,
                             IM_COL32(170, 70, 70, 7), 96);
     }
-    // The settings menu open over this: only the background behind it.
     if (rex::ui::QuickMenuDialog::IsOpen()) {
-      pad_seen_ = false;  // what closed it isn't a press here
+      pad_seen_ = false;
       return;
     }
 
@@ -180,7 +327,6 @@ class Installer final : public rex::ui::ImGuiDialog {
       }
       text::Draw(draw, size, pos, color, value);
     };
-    // Where the logo goes, the name.
     {
       const float big_size = 74.0f * u, mid_size = 64.0f * u, small_size = 30.0f * u;
       const float right = 1240.0f;
@@ -200,7 +346,6 @@ class Installer final : public rex::ui::ImGuiDialog {
       detail = message_;
     }
 
-    // The box: dark at the top to purple, beige rim; rows 42 apart.
     const float x0 = 86.0f, x1 = 616.0f, y0 = 60.0f;
     const float first_row = y0 + 30.0f, pitch = 42.0f, bar = 38.0f, item = 26.0f;
     const bool working = state == State::kWorking;
@@ -253,10 +398,13 @@ class Installer final : public rex::ui::ImGuiDialog {
       help = "Installing the game files: " + GigaBytes(done) + " of " + GigaBytes(total) +
              ". This only happens once.";
     } else {
-      // The choices: the chosen one lit up. Keyboard, mouse and any
-      // controller (SDL: Xbox, PlayStation, Switch).
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+      const char* labels[2] = {state == State::kError ? "Check .iso..." : "Install from .iso...",
+                               "Quit"};
+#else
       const char* labels[2] = {state == State::kError ? "Choose another .iso..." : "Choose .iso...",
                                "Quit"};
+#endif
       const rex::ui::QuickMenuDialog::PadState pads = rex::ui::ReadGamepadsBeforeGame();
       uint16_t buttons = pads.buttons;
       if (pads.thumb_ly > 16000) buttons |= 0x0001;
@@ -286,18 +434,24 @@ class Installer final : public rex::ui::ImGuiDialog {
       }
       if (!menu_open && (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
                          ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
-                         (pressed & (0x1000 | 0x0010)))) {  // A (Cross) or Start
+                         (pressed & (0x1000 | 0x0010)))) {
         activated = selected_;
       }
-      help = selected_ == 0
-                 ? "The game files weren't found. Choose your Dragon Ball Z: Burst Limit (USA) "
-                   "Xbox 360 disc image (.iso): its files are copied next to burstlimit.exe "
-                   "(about 3.3 GB). This only happens once, and the .iso isn't changed."
-                 : "Close the game.";
+      if (selected_ == 0) {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+        help = "Put the USA disc image (.iso) in E:\\BurstLimit or "
+               "D:\\developmentfiles\\BurstLimit, then press A. About 3.3 GB is copied to app storage.";
+#else
+        help = "The game files weren't found. Choose your Dragon Ball Z: Burst Limit (USA) "
+               "Xbox 360 disc image (.iso): its files are copied next to burstlimit.exe "
+               "(about 3.3 GB). This only happens once, and the .iso isn't changed.";
+#endif
+      } else {
+        help = "Close the game.";
+      }
     }
     draw->AddRect(at(x0, y0), at(x1, y1), IM_COL32(194, 180, 142, 255), radius, 0, 3.0f * u);
 
-    // The band: a line, the description (and what went wrong), the prompts.
     const float band_top = 516.0f, band_bottom = 680.0f;
     draw->AddRectFilled(at(0, band_top - 6.0f), at(1280, band_top - 3.0f),
                         IM_COL32(255, 255, 255, 200));
@@ -313,7 +467,6 @@ class Installer final : public rex::ui::ImGuiDialog {
                  detail, 1070.0f * u);
     }
     if (!working) {
-      // Arrows Select, the confirm button Confirm.
       const float prompt = 26.0f * u, r = 13.0f * u;
       const ImVec2 select_size = text::Measure(prompt, "Select");
       const ImVec2 confirm_size = text::Measure(prompt, "Confirm");
@@ -338,7 +491,6 @@ class Installer final : public rex::ui::ImGuiDialog {
       outlined(prompt, ImVec2(px, mid - select_size.y * 0.5f), IM_COL32(255, 255, 255, 255),
                "Select");
       px += select_size.x + 18.0f * u;
-      // The bottom face button, like the controller in use.
       const ImVec2 c(px + r, mid);
       if (style == 1) {
         draw->AddCircleFilled(c, r, IM_COL32(34, 38, 46, 255), 32);
@@ -359,7 +511,6 @@ class Installer final : public rex::ui::ImGuiDialog {
     }
     const std::string version = std::string("Recompiled ") + BURSTLIMIT_VERSION;
     text::Draw(draw, 18.0f * u, at(14.0f, 694.0f), IM_COL32(255, 255, 255, 150), version);
-    // The file picker is modal: open it outside this frame.
     if (activated == 0) {
       defer_([this] { ChooseImage(); });
     } else if (activated == 1) {
@@ -376,6 +527,15 @@ class Installer final : public rex::ui::ImGuiDialog {
     if (choosing_ || state_ == State::kWorking) {
       return;
     }
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+    const auto image = FindImage();
+    if (image.empty()) {
+      Fail("Put the USA Burst Limit disc image in E:\\BurstLimit or "
+           "D:\\developmentfiles\\BurstLimit, then choose again.");
+    } else {
+      Start(image);
+    }
+#else
     choosing_ = true;
     wchar_t file[MAX_PATH * 4] = {};
     OPENFILENAMEW dialog = {};
@@ -391,7 +551,24 @@ class Installer final : public rex::ui::ImGuiDialog {
     if (picked) {
       Start(std::filesystem::path(file));
     }
+#endif
   }
+
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  static std::filesystem::path FindImage() {
+    for (const auto& folder : {std::filesystem::path(L"E:\\BurstLimit"),
+                               std::filesystem::path(L"D:\\developmentfiles\\BurstLimit")}) {
+      std::error_code error;
+      for (std::filesystem::directory_iterator it(folder, error), end;
+           !error && it != end; it.increment(error)) {
+        if (it->is_regular_file(error) && _wcsicmp(it->path().extension().c_str(), L".iso") == 0) {
+          return it->path();
+        }
+      }
+    }
+    return {};
+  }
+#endif
 
   void Start(const std::filesystem::path& image) {
     if (worker_.joinable()) {
@@ -415,8 +592,126 @@ class Installer final : public rex::ui::ImGuiDialog {
     state_ = State::kError;
   }
 
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+  void InstallUwp(const std::filesystem::path& image) {
+    try {
+      winrt::init_apartment(winrt::apartment_type::multi_threaded);
+      DiscReader disc(image);
+      std::vector<DiscFile> files;
+      if (!disc.List(files)) {
+        Fail("This file isn't a readable Xbox 360 disc image.");
+        return;
+      }
+      const auto xex = std::find_if(files.begin(), files.end(), [](const DiscFile& file) {
+        return _stricmp(file.path.generic_string().c_str(), "default.xex") == 0;
+      });
+      if (xex == files.end()) {
+        Fail("This disc image has no default.xex.");
+        return;
+      }
+      std::vector<uint8_t> xex_bytes(xex->size);
+      if (!disc.Read(xex->offset, xex_bytes.data(), xex->size)) {
+        Fail("Couldn't read default.xex from the disc image.");
+        return;
+      }
+      const auto sha1 = Sha1Hex(xex_bytes.data(), xex_bytes.size());
+      if (sha1 != kUsaXexSha1) {
+        REXLOG_ERROR("Install: default.xex SHA-1 {} (size {})", sha1, xex->size);
+        Fail("This isn't the Dragon Ball Z: Burst Limit USA disc.");
+        return;
+      }
+      const auto xex_path = xex->path;
+      std::stable_sort(files.begin(), files.end(), [&](const DiscFile& a, const DiscFile& b) {
+        if ((a.path == xex_path) != (b.path == xex_path)) {
+          return b.path == xex_path;
+        }
+        return a.offset < b.offset;
+      });
+      uint64_t total = 0;
+      for (const auto& file : files) {
+        total += file.size;
+      }
+      total_ = total;
+      std::error_code error;
+      std::filesystem::create_directories(target_, error);
+      if (error) {
+        Fail("Couldn't create the game folder.");
+        return;
+      }
+      const auto space = std::filesystem::space(target_, error);
+      if (!error && space.available < total + (64ull << 20)) {
+        Fail("The game needs " + GigaBytes(total) + " of free app storage.");
+        return;
+      }
+      std::vector<uint8_t> buffer(8u << 20);
+      for (const auto& file : files) {
+        if (cancel_) {
+          return;
+        }
+        SetMessage(file.path.generic_string());
+        const auto path = target_ / file.path;
+        std::filesystem::create_directories(path.parent_path(), error);
+        if (error) {
+          Fail("Couldn't create " + file.path.generic_string());
+          return;
+        }
+        CREATEFILE2_EXTENDED_PARAMETERS options = {};
+        options.dwSize = sizeof(options);
+        options.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+        options.dwFileFlags = FILE_FLAG_SEQUENTIAL_SCAN;
+        HANDLE out = CreateFile2(path.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, &options);
+        if (out == INVALID_HANDLE_VALUE) {
+          Fail("Couldn't write " + file.path.generic_string());
+          return;
+        }
+        bool copied = true;
+        uint64_t remaining = file.size;
+        uint64_t offset = file.offset;
+        while (remaining && !cancel_) {
+          const DWORD chunk = DWORD(std::min<uint64_t>(remaining, buffer.size()));
+          DWORD written = 0;
+          if (!disc.Read(offset, buffer.data(), chunk) ||
+              !WriteFile(out, buffer.data(), chunk, &written, nullptr) || written != chunk) {
+            Fail("Couldn't copy " + file.path.generic_string());
+            copied = false;
+            break;
+          }
+          offset += chunk;
+          remaining -= chunk;
+          done_bytes_ += chunk;
+        }
+        CloseHandle(out);
+        if (!copied || cancel_) {
+          std::filesystem::remove(path, error);
+          return;
+        }
+      }
+      std::filesystem::remove(target_ / "PUT_GAME_FILES_HERE.txt", error);
+      REXLOG_INFO("Install: {} files, {} copied to {}", files.size(), GigaBytes(total),
+                  target_.string());
+      state_ = State::kDone;
+      defer_([this] {
+        auto done = done_;
+        auto target = target_;
+        done(target);
+      });
+    } catch (const winrt::hresult_error& error) {
+      REXLOG_ERROR("Install: Windows storage error {:#x}", uint32_t(error.code()));
+      if (_wcsicmp(image.root_name().c_str(), L"D:") == 0 &&
+          error.code() == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)) {
+        Fail("Xbox denied access to D:\\DevelopmentFiles. Use E:\\BurstLimit for this ISO.");
+      } else {
+        Fail("Couldn't access the disc image or app storage.");
+      }
+    }
+  }
+#endif
+
   void Install(const std::filesystem::path& image) {
     REXLOG_INFO("Install: from {}", image.string());
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+    InstallUwp(image);
+#else
     rex::filesystem::DiscImageDevice disc("\\Device\\BurstLimitInstall", image);
     if (!disc.Initialize() || !disc.root()) {
       Fail("This file isn't an Xbox 360 disc image.");
@@ -439,8 +734,6 @@ class Installer final : public rex::ui::ImGuiDialog {
 
     std::vector<CopyItem> files;
     CollectFiles(disc.root(), {}, files);
-    // default.xex last (it marks the install as complete); the rest in disc
-    // order, so a hard drive reads the image front to back.
     std::stable_sort(files.begin(), files.end(), [xex](const CopyItem& a, const CopyItem& b) {
       if ((a.entry == xex) != (b.entry == xex)) {
         return b.entry == xex;
@@ -462,8 +755,17 @@ class Installer final : public rex::ui::ImGuiDialog {
       return;
     }
 
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+    CREATEFILE2_EXTENDED_PARAMETERS source_options = {};
+    source_options.dwSize = sizeof(source_options);
+    source_options.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+    source_options.dwFileFlags = FILE_FLAG_SEQUENTIAL_SCAN;
+    HANDLE source = CreateFile2(image.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                OPEN_EXISTING, &source_options);
+#else
     HANDLE source = CreateFileW(image.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                                 OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+#endif
     if (source == INVALID_HANDLE_VALUE) {
       Fail("Couldn't open the disc image.");
       return;
@@ -478,8 +780,16 @@ class Installer final : public rex::ui::ImGuiDialog {
       SetMessage(item.relative.generic_string());
       const std::filesystem::path path = target_ / item.relative;
       std::filesystem::create_directories(path.parent_path(), error);
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+      CREATEFILE2_EXTENDED_PARAMETERS output_options = {};
+      output_options.dwSize = sizeof(output_options);
+      output_options.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+      output_options.dwFileFlags = FILE_FLAG_SEQUENTIAL_SCAN;
+      HANDLE out = CreateFile2(path.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, &output_options);
+#else
       HANDLE out = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+#endif
       if (out == INVALID_HANDLE_VALUE) {
         Fail("Couldn't write " + path.string());
         ok = false;
@@ -507,7 +817,6 @@ class Installer final : public rex::ui::ImGuiDialog {
       }
       CloseHandle(out);
       if (!ok || cancel_) {
-        // Don't leave a half-written default.xex looking installed.
         std::filesystem::remove(path, error);
         break;
       }
@@ -516,17 +825,16 @@ class Installer final : public rex::ui::ImGuiDialog {
     if (!ok || cancel_) {
       return;
     }
-    // The release zip's placeholder.
     std::filesystem::remove(target_ / "PUT_GAME_FILES_HERE.txt", error);
     REXLOG_INFO("Install: {} files, {} copied to {}", files.size(), GigaBytes(total),
                 target_.string());
     state_ = State::kDone;
-    // On the UI thread. `done` may destroy this dialog, so it runs from copies.
     defer_([this] {
       auto done = done_;
       auto target = target_;
       done(target);
     });
+#endif
   }
 
   std::filesystem::path target_;
