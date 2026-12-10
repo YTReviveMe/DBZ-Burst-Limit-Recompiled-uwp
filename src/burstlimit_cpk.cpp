@@ -22,6 +22,12 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#if defined(_WIN32)
+#include <windows.h>
+#if defined(_WIN32) && WINAPI_FAMILY == WINAPI_FAMILY_APP
+#include <fileapifromapp.h>
+#endif
+#endif
 
 namespace {
 
@@ -204,11 +210,54 @@ class UtfTable {
   std::vector<Column> columns_;
 };
 
-bool ReadChunk(std::ifstream& file, uint64_t offset, const char* magic, UtfTable& table) {
+class GameFile {
+ public:
+  explicit GameFile(const std::filesystem::path& path)
+#if defined(_WIN32) && WINAPI_FAMILY == WINAPI_FAMILY_APP
+      {
+    CREATEFILE2_EXTENDED_PARAMETERS options = {};
+    options.dwSize = sizeof(options);
+    options.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+    options.dwFileFlags = FILE_FLAG_RANDOM_ACCESS;
+    handle_ = CreateFile2FromAppW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                  OPEN_EXISTING, &options);
+  }
+
+  ~GameFile() {
+    if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+  }
+
+  explicit operator bool() const { return handle_ != INVALID_HANDLE_VALUE; }
+
+  bool Read(uint64_t offset, void* bytes, size_t size) {
+    if (size > MAXDWORD) return false;
+    LARGE_INTEGER position;
+    position.QuadPart = offset;
+    DWORD count = 0;
+    return SetFilePointerEx(handle_, position, nullptr, FILE_BEGIN) &&
+           ReadFile(handle_, bytes, DWORD(size), &count, nullptr) && count == size;
+  }
+
+ private:
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+      : file_(path, std::ios::binary) {}
+
+  explicit operator bool() const { return bool(file_); }
+
+  bool Read(uint64_t offset, void* bytes, size_t size) {
+    file_.seekg(std::streamoff(offset));
+    return bool(file_.read(reinterpret_cast<char*>(bytes), std::streamsize(size)));
+  }
+
+ private:
+  std::ifstream file_;
+#endif
+};
+
+bool ReadChunk(GameFile& file, uint64_t offset, const char* magic, UtfTable& table) {
   uint8_t head[16];
-  file.seekg(std::streamoff(offset));
-  if (!file.read(reinterpret_cast<char*>(head), sizeof(head)) ||
-      std::memcmp(head, magic, 4) != 0) {
+  if (!file.Read(offset, head, sizeof(head)) || std::memcmp(head, magic, 4) != 0) {
     return false;
   }
   const uint64_t size = Le64(head + 8);
@@ -216,7 +265,7 @@ bool ReadChunk(std::ifstream& file, uint64_t offset, const char* magic, UtfTable
     return false;
   }
   std::vector<uint8_t> bytes(size);
-  return file.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(size)) &&
+  return file.Read(offset + sizeof(head), bytes.data(), size) &&
          table.Parse(std::move(bytes));
 }
 
@@ -294,7 +343,7 @@ bool SameName(std::string_view a, std::string_view b) {
 
 bool ReadFromCpk(const std::filesystem::path& cpk, std::string_view name,
                  std::vector<uint8_t>& data) {
-  std::ifstream file(cpk, std::ios::binary);
+  GameFile file(cpk);
   UtfTable header, toc;
   uint64_t toc_offset = 0, content_offset = 0;
   if (!file || !ReadChunk(file, 0, "CPK ", header) || !header.Int(0, "TocOffset", toc_offset) ||
@@ -319,8 +368,7 @@ bool ReadFromCpk(const std::filesystem::path& cpk, std::string_view name,
     }
     toc.Int(row, "ExtractSize", extract_size);
     std::vector<uint8_t> stored(size);
-    file.seekg(std::streamoff(base + offset));
-    if (!file.read(reinterpret_cast<char*>(stored.data()), std::streamsize(size))) {
+    if (!file.Read(base + offset, stored.data(), size)) {
       return false;
     }
     if (extract_size && extract_size != size) {
@@ -425,8 +473,24 @@ bool DecodeDxt(const uint8_t* data, size_t size, int format, uint32_t width, uin
 
 bool BurstLimitReadGameFile(const std::filesystem::path& game_data_root, std::string_view name,
                             std::vector<uint8_t>& data) {
-  std::error_code error;
   const std::filesystem::path folder = game_data_root / "LONG2DATA";
+#if defined(_WIN32) && WINAPI_FAMILY == WINAPI_FAMILY_APP
+  WIN32_FIND_DATAW found;
+  HANDLE search = FindFirstFileExFromAppW((folder / L"*.cpk").c_str(), FindExInfoBasic,
+                                          &found, FindExSearchNameMatch, nullptr, 0);
+  if (search == INVALID_HANDLE_VALUE) return false;
+  bool loaded = false;
+  do {
+    if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+        ReadFromCpk(folder / found.cFileName, name, data)) {
+      loaded = true;
+      break;
+    }
+  } while (FindNextFileW(search, &found));
+  FindClose(search);
+  return loaded;
+#else
+  std::error_code error;
   for (const auto& entry : std::filesystem::directory_iterator(folder, error)) {
     const std::string file = entry.path().filename().string();
     if (entry.is_regular_file(error) && file.size() > 4 &&
@@ -435,6 +499,7 @@ bool BurstLimitReadGameFile(const std::filesystem::path& game_data_root, std::st
     }
   }
   return false;
+#endif
 }
 
 bool BurstLimitListNut(const std::vector<uint8_t>& nut,

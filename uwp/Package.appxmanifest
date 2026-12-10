@@ -30,6 +30,9 @@
             <uap:SupportedFileTypes>
               <uap:FileType>.iso</uap:FileType>
               <uap:FileType>.xex</uap:FileType>
+              <uap:FileType>.cpk</uap:FileType>
+              <uap:FileType>.afs</uap:FileType>
+              <uap:FileType>.sfd</uap:FileType>
               <uap:FileType>.png</uap:FileType>
               <uap:FileType>.dds</uap:FileType>
               <uap:FileType>.archive</uap:FileType>

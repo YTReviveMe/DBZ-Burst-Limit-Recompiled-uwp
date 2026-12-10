@@ -214,7 +214,7 @@ index 5744a90..c3b61a7 100644
 +                               reinterpret_cast<LPFIBER_START_ROUTINE>(entry), arg);
    if (!f->handle_) {
 diff --git a/src/core/filesystem_win.cpp b/src/core/filesystem_win.cpp
-index c5a2c5d..7f39ae5 100644
+index c5a2c5d..b4978a7 100644
 --- a/src/core/filesystem_win.cpp
 +++ b/src/core/filesystem_win.cpp
 @@ -14,3 +14,9 @@
@@ -272,6 +272,23 @@ index c5a2c5d..7f39ae5 100644
 -                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
 +  HANDLE handle = OpenWinFile(path.c_str(), open_access, share_mode, creation_disposition,
 +                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS);
+   if (handle == INVALID_HANDLE_VALUE) {
+@@ -219,3 +247,7 @@ bool GetInfo(const std::filesystem::path& path, FileInfo* out_info) {
+   WIN32_FILE_ATTRIBUTE_DATA data = {};
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++  if (!GetFileAttributesExFromAppW(path.c_str(), GetFileExInfoStandard, &data)) {
++#else
+   if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
++#endif
+     return false;
+@@ -241,3 +273,8 @@ std::vector<FileInfo> ListFiles(const std::filesystem::path& path) {
+   WIN32_FIND_DATAW ffd;
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++  HANDLE handle = FindFirstFileExFromAppW((path / "*").c_str(), FindExInfoBasic, &ffd,
++                                          FindExSearchNameMatch, nullptr, 0);
++#else
+   HANDLE handle = FindFirstFileW((path / "*").c_str(), &ffd);
++#endif
    if (handle == INVALID_HANDLE_VALUE) {
 diff --git a/src/core/logging.cpp b/src/core/logging.cpp
 index e8de147..9b8fb1c 100644
@@ -409,18 +426,21 @@ index 6085abc..12562a6 100644
 +                                 FILE_ATTRIBUTE_NORMAL);
        if (file_handle_ == Win32MappedMemory::kFileHandleInvalid) {
 diff --git a/src/core/platform_win.h b/src/core/platform_win.h
-index 22d6566..f75f12a 100644
+index 22d6566..693fc5c 100644
 --- a/src/core/platform_win.h
 +++ b/src/core/platform_win.h
-@@ -29,2 +29,3 @@
+@@ -29,2 +29,6 @@
  #include <bcrypt.h>
++#if WINAPI_FAMILY == WINAPI_FAMILY_APP
++#include <fileapifromapp.h>
++#endif
 +#if WINAPI_FAMILY != WINAPI_FAMILY_APP
  #include <dwmapi.h>
-@@ -34,2 +35,3 @@
+@@ -34,2 +38,3 @@
  #include <tpcshrd.h>
 +#endif
  #undef DeleteBitmap
-@@ -37 +39,14 @@
+@@ -37 +42,14 @@
  #undef GetFirstChild
 +
 +inline HANDLE OpenWinFile(const wchar_t* path, DWORD access, DWORD share,
@@ -430,7 +450,7 @@ index 22d6566..f75f12a 100644
 +  options.dwSize = sizeof(options);
 +  options.dwFileAttributes = flags & 0xFFFF;
 +  options.dwFileFlags = flags & 0xFFFF0000;
-+  return CreateFile2(path, access, share, creation, &options);
++  return CreateFile2FromAppW(path, access, share, creation, &options);
 +#else
 +  return CreateFileW(path, access, share, nullptr, creation, flags, nullptr);
 +#endif
@@ -497,6 +517,16 @@ index 896dfec..ef6cb28 100644
 +#endif
 +  }
  };
+diff --git a/src/filesystem/devices/host_path_device.cpp b/src/filesystem/devices/host_path_device.cpp
+index f68b79a..c6e78f8 100644
+--- a/src/filesystem/devices/host_path_device.cpp
++++ b/src/filesystem/devices/host_path_device.cpp
+@@ -35,3 +35,4 @@ HostPathDevice::~HostPathDevice() = default;
+ bool HostPathDevice::Initialize() {
+-  if (!std::filesystem::exists(host_path_)) {
++  FileInfo root_info;
++  if (!GetInfo(host_path_, &root_info)) {
+     if (!read_only_) {
 diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
 index 238fbe8..3148531 100644
 --- a/src/graphics/d3d12/command_processor.cpp
@@ -1183,6 +1213,16 @@ index 5709e6d..0b94c3f 100644
 -  if (rex::string::utf8_starts_with(path, u8"\\??\\")) {
 +  if (rex::string::utf8_starts_with(path, "\\??\\")) {
      path = path.substr(4);  // Strip the full qualifier
+diff --git a/src/system/runtime.cpp b/src/system/runtime.cpp
+index c10694c..46bb72c 100644
+--- a/src/system/runtime.cpp
++++ b/src/system/runtime.cpp
+@@ -300,3 +300,4 @@ bool Runtime::SetupVfs() {
+   auto abs_game_root = std::filesystem::absolute(game_data_root_);
+-  if (!std::filesystem::exists(abs_game_root)) {
++  filesystem::FileInfo game_info;
++  if (!filesystem::GetInfo(abs_game_root, &game_info)) {
+     REXSYS_ERROR("Runtime::SetupVfs: game_data_root does not exist: {}", abs_game_root.string());
 diff --git a/src/ui/d3d12/d3d12_presenter.cpp b/src/ui/d3d12/d3d12_presenter.cpp
 index c3601c9..ccb26ab 100644
 --- a/src/ui/d3d12/d3d12_presenter.cpp

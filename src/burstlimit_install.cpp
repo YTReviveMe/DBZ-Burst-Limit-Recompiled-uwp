@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #if WINAPI_FAMILY == WINAPI_FAMILY_APP
+#include <fileapifromapp.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Storage.h>
@@ -46,6 +47,30 @@ rex::ui::ButtonGlyphs BurstLimitGlyphsForStyle(int style);
 REXCVAR_DEFINE_STRING(install_iso, "", "Setup",
                       "First start without the game files: install from this disc image "
                       "instead of asking for one");
+
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+std::filesystem::path BurstLimitFindIso() {
+  for (const auto& folder : {std::filesystem::path(L"E:\\BurstLimit"),
+                             std::filesystem::path(L"D:\\developmentfiles\\BurstLimit")}) {
+    WIN32_FIND_DATAW found;
+    HANDLE search = FindFirstFileExFromAppW((folder / L"*.iso").c_str(), FindExInfoBasic,
+                                            &found, FindExSearchNameMatch, nullptr, 0);
+    if (search == INVALID_HANDLE_VALUE) continue;
+    std::filesystem::path image;
+    do {
+      if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        image = folder / found.cFileName;
+        break;
+      }
+    } while (FindNextFileW(search, &found));
+    FindClose(search);
+    if (!image.empty()) {
+      return image;
+    }
+  }
+  return {};
+}
+#endif
 
 namespace {
 
@@ -118,8 +143,8 @@ class DiscReader {
       options.dwSize = sizeof(options);
       options.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
       options.dwFileFlags = FILE_FLAG_SEQUENTIAL_SCAN;
-      source_ = CreateFile2(path.c_str(), GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING,
-                            &options);
+      source_ = CreateFile2FromAppW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                    OPEN_EXISTING, &options);
       if (source_ == INVALID_HANDLE_VALUE) {
         throw winrt::hresult_error(HRESULT_FROM_WIN32(GetLastError()));
       }
@@ -276,7 +301,7 @@ class Installer final : public rex::ui::ImGuiDialog {
       Start(std::filesystem::u8path(image));
     }
 #if WINAPI_FAMILY == WINAPI_FAMILY_APP
-    else if (const auto found = FindImage(); !found.empty()) {
+    else if (const auto found = BurstLimitFindIso(); !found.empty()) {
       Start(found);
     }
 #endif
@@ -439,8 +464,8 @@ class Installer final : public rex::ui::ImGuiDialog {
       }
       if (selected_ == 0) {
 #if WINAPI_FAMILY == WINAPI_FAMILY_APP
-        help = "Put the USA disc image (.iso) in E:\\BurstLimit or "
-               "D:\\developmentfiles\\BurstLimit, then press A. About 3.3 GB is copied to app storage.";
+        help = "Put the USA .iso in E:\\BurstLimit or D:\\developmentfiles\\BurstLimit, "
+               "then press A. About 3.3 GB is extracted beside the .iso.";
 #else
         help = "The game files weren't found. Choose your Dragon Ball Z: Burst Limit (USA) "
                "Xbox 360 disc image (.iso): its files are copied next to burstlimit.exe "
@@ -528,7 +553,7 @@ class Installer final : public rex::ui::ImGuiDialog {
       return;
     }
 #if WINAPI_FAMILY == WINAPI_FAMILY_APP
-    const auto image = FindImage();
+    const auto image = BurstLimitFindIso();
     if (image.empty()) {
       Fail("Put the USA Burst Limit disc image in E:\\BurstLimit or "
            "D:\\developmentfiles\\BurstLimit, then choose again.");
@@ -554,26 +579,13 @@ class Installer final : public rex::ui::ImGuiDialog {
 #endif
   }
 
-#if WINAPI_FAMILY == WINAPI_FAMILY_APP
-  static std::filesystem::path FindImage() {
-    for (const auto& folder : {std::filesystem::path(L"E:\\BurstLimit"),
-                               std::filesystem::path(L"D:\\developmentfiles\\BurstLimit")}) {
-      std::error_code error;
-      for (std::filesystem::directory_iterator it(folder, error), end;
-           !error && it != end; it.increment(error)) {
-        if (it->is_regular_file(error) && _wcsicmp(it->path().extension().c_str(), L".iso") == 0) {
-          return it->path();
-        }
-      }
-    }
-    return {};
-  }
-#endif
-
   void Start(const std::filesystem::path& image) {
     if (worker_.joinable()) {
       worker_.join();
     }
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+    target_ = image.parent_path();
+#endif
     total_ = 0;
     done_bytes_ = 0;
     SetMessage("Reading the disc image...");
@@ -633,14 +645,9 @@ class Installer final : public rex::ui::ImGuiDialog {
       }
       total_ = total;
       std::error_code error;
-      std::filesystem::create_directories(target_, error);
-      if (error) {
-        Fail("Couldn't create the game folder.");
-        return;
-      }
       const auto space = std::filesystem::space(target_, error);
       if (!error && space.available < total + (64ull << 20)) {
-        Fail("The game needs " + GigaBytes(total) + " of free app storage.");
+        Fail("The game needs " + GigaBytes(total) + " of free space beside the .iso.");
         return;
       }
       std::vector<uint8_t> buffer(8u << 20);
@@ -650,16 +657,21 @@ class Installer final : public rex::ui::ImGuiDialog {
         }
         SetMessage(file.path.generic_string());
         const auto path = target_ / file.path;
-        std::filesystem::create_directories(path.parent_path(), error);
-        if (error) {
-          Fail("Couldn't create " + file.path.generic_string());
-          return;
+        auto parent = target_;
+        for (const auto& part : file.path.parent_path()) {
+          parent /= part;
+          if (!CreateDirectoryFromAppW(parent.c_str(), nullptr) &&
+              GetLastError() != ERROR_ALREADY_EXISTS) {
+            Fail("Couldn't create " + file.path.generic_string());
+            return;
+          }
         }
         CREATEFILE2_EXTENDED_PARAMETERS options = {};
         options.dwSize = sizeof(options);
         options.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
         options.dwFileFlags = FILE_FLAG_SEQUENTIAL_SCAN;
-        HANDLE out = CreateFile2(path.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, &options);
+        HANDLE out = CreateFile2FromAppW(path.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS,
+                                         &options);
         if (out == INVALID_HANDLE_VALUE) {
           Fail("Couldn't write " + file.path.generic_string());
           return;
@@ -682,11 +694,10 @@ class Installer final : public rex::ui::ImGuiDialog {
         }
         CloseHandle(out);
         if (!copied || cancel_) {
-          std::filesystem::remove(path, error);
+          DeleteFileFromAppW(path.c_str());
           return;
         }
       }
-      std::filesystem::remove(target_ / "PUT_GAME_FILES_HERE.txt", error);
       REXLOG_INFO("Install: {} files, {} copied to {}", files.size(), GigaBytes(total),
                   target_.string());
       state_ = State::kDone;
@@ -699,9 +710,9 @@ class Installer final : public rex::ui::ImGuiDialog {
       REXLOG_ERROR("Install: Windows storage error {:#x}", uint32_t(error.code()));
       if (_wcsicmp(image.root_name().c_str(), L"D:") == 0 &&
           error.code() == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)) {
-        Fail("Xbox denied access to D:\\DevelopmentFiles. Use E:\\BurstLimit for this ISO.");
+        Fail("Xbox denied access to D:. Use E:\\BurstLimit or check D: permissions.");
       } else {
-        Fail("Couldn't access the disc image or app storage.");
+        Fail("Couldn't access the disc image or its game folder.");
       }
     }
   }

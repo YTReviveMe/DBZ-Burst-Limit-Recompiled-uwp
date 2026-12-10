@@ -9,6 +9,7 @@
 #include <vector>
 #include <windows.h>
 #if WINAPI_FAMILY == WINAPI_FAMILY_APP
+#include <fileapifromapp.h>
 #include <SDL3/SDL_system.h>
 #endif
 
@@ -81,6 +82,9 @@ std::unique_ptr<rex::ui::ImGuiDialog> BurstLimitCreateStartScreen(
     const std::filesystem::path& config);
 // burstlimit_discord.cpp
 void BurstLimitDiscordSetup();
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+std::filesystem::path BurstLimitFindIso();
+#endif
 // burstlimit_menusound.cpp: the game's menu sounds (0 move, 1 confirm, 2 back,
 // 3 not possible, 4 start the game, 5 a menu opens, 6 it closes).
 void BurstLimitMenuSoundsSetup(const std::filesystem::path& game_data_root);
@@ -209,9 +213,6 @@ class BurstlimitApp : public rex::ReXApp {
     BurstLimitOnlineSetup();
   }
 
-  // No game files yet (first start): ask for the disc image and copy its
-  // files next to the exe (burstlimit_install.cpp), then start. With them, the
-  // start screen (burstlimit_launcher.cpp) first, unless it's turned off.
   std::optional<rex::PathConfig> OnFinalizePaths(
       const rex::PathConfig& defaults, std::function<void(rex::PathConfig)> resume) override {
     BurstLimitTexPackChooseStorage(ExeDirectory());
@@ -957,11 +958,13 @@ class BurstlimitApp : public rex::ReXApp {
   }
 
   static std::filesystem::path InstallDirectory() {
+#if WINAPI_FAMILY == WINAPI_FAMILY_APP
+    return {};
+#else
     return ExeDirectory() / L"game_data_root";
+#endif
   }
 
-  // Portable build: always load game files beside burstlimit.exe.
-  // This intentionally ignores stale game_data_root values from old configs.
   void OnConfigurePaths(rex::PathConfig& paths) override {
 #if WINAPI_FAMILY == WINAPI_FAMILY_APP
     paths.config_path = ExeDirectory() / L"burstlimit.toml";
@@ -978,14 +981,28 @@ class BurstlimitApp : public rex::ReXApp {
     }
 
 #if WINAPI_FAMILY == WINAPI_FAMILY_APP
+    auto game_exists = [](const std::filesystem::path& root) {
+      WIN32_FILE_ATTRIBUTE_DATA attributes;
+      return GetFileAttributesExFromAppW((root / L"default.xex").c_str(),
+                                         GetFileExInfoStandard, &attributes) &&
+             !(attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    };
     for (const auto& root : {std::filesystem::path(L"E:\\BurstLimit"),
-                             std::filesystem::path(L"D:\\developmentfiles\\BurstLimit"),
-                             ExeDirectory()}) {
+                             std::filesystem::path(L"D:\\developmentfiles\\BurstLimit")}) {
       for (const auto& game_root : {root / L"game_data_root", root}) {
-        if (std::filesystem::exists(game_root / L"default.xex")) {
+        if (game_exists(game_root)) {
           paths.game_data_root = game_root;
           return;
         }
+      }
+    }
+    if (!BurstLimitFindIso().empty()) {
+      return;
+    }
+    for (const auto& game_root : {ExeDirectory() / L"game_data_root", ExeDirectory()}) {
+      if (game_exists(game_root)) {
+        paths.game_data_root = game_root;
+        return;
       }
     }
 #else
