@@ -403,7 +403,7 @@ struct Select {
   // The extra character each side picked (-1 none), for the match.
   std::array<int, 2> pick{-1, -1};
   std::array<bool, 2> ultimates_told{};
-  // The slot whose own list the side's Ultimate window shows (-1 none).
+  // The extra character in the side's Ultimate window (-1 none).
   std::array<int, 2> ultimate_window{-1, -1};
   // Online: this console's side, the only one with the page (-1 offline).
   int online_side = -1;
@@ -2810,7 +2810,7 @@ void BurstLimitSlotsTint(PPCRegister& r7, PPCRegister& r9, PPCRegister& r11) {
 // Mid-asm hook at 0x82234350 in sub_82234140 (the Ultimate window after a
 // pick): r11 = the character's list ({count, (text, ultimate) x n}), r29 =
 // the character, r31 = the side. An extra character with ultimates in its
-// slot.toml: its own list.
+// slot.toml uses its own list.
 void BurstLimitSlotsUltimates(PPCRegister& r11, PPCRegister& r29, PPCRegister& r31) {
   const uint32_t side = r31.u32;
   if (side > 1) {
@@ -2823,16 +2823,23 @@ void BurstLimitSlotsUltimates(PPCRegister& r11, PPCRegister& r29, PPCRegister& r
     return;
   }
   Slot& slot = g_slots[index];
-  if (slot.ultimates.empty() || r29.u32 != slot.base || !slot.ultimate_list) {
+  if (r29.u32 != slot.base || (!slot.ultimates.empty() && !slot.ultimate_list)) {
     return;
   }
-  r11.u64 = slot.ultimate_list;
+  if (!slot.ultimates.empty()) {
+    r11.u64 = slot.ultimate_list;
+  }
   g_select.ultimate_window[side] = index;
   if (!g_select.ultimates_told[side]) {
     g_select.ultimates_told[side] = true;
-    REXLOG_INFO("Slots: side {}'s Ultimate window: {}'s own list ({} entr{})", side, slot.code,
-                std::min<size_t>(slot.ultimates.size(), 3),
-                slot.ultimates.size() == 1 ? "y" : "ies");
+    if (slot.ultimates.empty()) {
+      REXLOG_INFO("Slots: side {}'s Ultimate window: {} uses its base character's list", side,
+                  slot.code);
+    } else {
+      REXLOG_INFO("Slots: side {}'s Ultimate window: {}'s own list ({} entr{})", side,
+                  slot.code, std::min<size_t>(slot.ultimates.size(), 3),
+                  slot.ultimates.size() == 1 ? "y" : "ies");
+    }
   }
 }
 
@@ -2840,7 +2847,7 @@ void BurstLimitSlotsUltimates(PPCRegister& r11, PPCRegister& r29, PPCRegister& r
 // r19 = the side's window block, whose bytes +16..+18 are each entry's
 // "locked" (the save's +2377 byte of the base character's ultimate slot is 0:
 // the name becomes "???" (text 36), no bar cost, not selectable) and +19..+21
-// its NEW mark. An extra character's own list: all unlocked, none NEW.
+// its NEW mark. An extra character's list: all unlocked, none NEW.
 void BurstLimitSlotsUltimatesUnlock(PPCRegister& r19, PPCRegister& r31) {
   auto* memory = GuestMemory();
   const uint32_t side = r31.u32;
